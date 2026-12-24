@@ -189,12 +189,11 @@ extension ShellSessionController {
     }
 }
 
-private final class TerminalScreen: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIEditMenuInteractionDelegate {
+private final class TerminalScreen: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     private let controller: ShellSessionController
     private let pictureLayer = CALayer()
     private var picture: CGImage?
     private var scrolled: CGFloat = 0
-    private var holdStart = CGPoint.zero
     var control = false
     var alt = false
     var onModifiersUsed: () -> Void = {}
@@ -202,7 +201,6 @@ private final class TerminalScreen: UIView, UIKeyInput, UIGestureRecognizerDeleg
     private var requested = CGSize.zero
     private let pinch = UIPinchGestureRecognizer()
     private var pinchStart = defaultTerminalTextSize
-    private var menu: UIEditMenuInteraction!
     var onKeyboardHidden: () -> Void = {}
 
     init(controller: ShellSessionController) {
@@ -212,8 +210,6 @@ private final class TerminalScreen: UIView, UIKeyInput, UIGestureRecognizerDeleg
         pictureLayer.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull()]
         layer.addSublayer(pictureLayer)
         clipsToBounds = true
-        menu = UIEditMenuInteraction(delegate: self)
-        addInteraction(menu)
         pinch.addTarget(self, action: #selector(pinched))
         pinch.delegate = self
         addGestureRecognizer(pinch)
@@ -278,41 +274,15 @@ private final class TerminalScreen: UIView, UIKeyInput, UIGestureRecognizerDeleg
         let point = gesture.location(in: self)
         switch gesture.state {
         case .began:
-            holdStart = point
             controller.session?.sendKey(keysym: Keysym.shift, pressed: true)
             send(point, 0)
             send(point, 1)
         case .changed:
             send(point, 1)
-        case .ended:
-            send(point, 0)
-            controller.session?.sendKey(keysym: Keysym.shift, pressed: false)
-            showMenu(at: point, after: hypot(point.x - holdStart.x, point.y - holdStart.y) > 8 ? 0.25 : 0)
         default:
             send(point, 0)
             controller.session?.sendKey(keysym: Keysym.shift, pressed: false)
         }
-    }
-
-    private func showMenu(at point: CGPoint, after delay: TimeInterval = 0) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            self?.menu.presentEditMenu(with: UIEditMenuConfiguration(identifier: nil, sourcePoint: point))
-        }
-    }
-
-    func editMenuInteraction(
-        _ interaction: UIEditMenuInteraction,
-        menuFor configuration: UIEditMenuConfiguration,
-        suggestedActions: [UIMenuElement]
-    ) -> UIMenu? {
-        var actions: [UIAction] = []
-        if let text = controller.remoteText {
-            actions.append(UIAction(title: "Copy \(preview(text))") { _ in copyToPasteboard(text) })
-        }
-        if UIPasteboard.general.hasStrings {
-            actions.append(UIAction(title: "Paste") { [controller] _ in controller.paste() })
-        }
-        return UIMenu(children: actions)
     }
 
     @objc private func pinched(_ gesture: UIPinchGestureRecognizer) {
@@ -342,7 +312,6 @@ private final class TerminalScreen: UIView, UIKeyInput, UIGestureRecognizerDeleg
         case .changed: send(point, 1)
         default:
             send(point, 0)
-            if gesture.state == .ended { showMenu(at: point, after: 0.25) }
         }
     }
 
