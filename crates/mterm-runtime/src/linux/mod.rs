@@ -319,6 +319,8 @@ impl Kernel {
     }
 
     fn run(&mut self, input: Option<Receiver<TtyInput>>, limit: Option<Instant>) {
+        // Times in a row that waking up found nothing to do.
+        let mut idle = 0u32;
         loop {
             if let Some(rx) = &input {
                 loop {
@@ -339,6 +341,7 @@ impl Kernel {
                 return;
             }
             if progressed {
+                idle = 0;
                 continue;
             }
             // Everything is waiting: sleep until input, a timer or a host job.
@@ -348,15 +351,19 @@ impl Kernel {
                 for t in [p.deadline, p.alarm].into_iter().flatten() {
                     wait = wait.min(t.saturating_duration_since(now));
                 }
-                // Sockets have no wake-up channel, so poll them often.
+                // Sockets have no wake-up channel, so poll them: often at first,
+                // then less so, to let the device sleep at an idle prompt.
                 if p.state == State::Blocked && matches!(p.cpu.regs[17], 63..=73 | 200..=269) {
-                    wait = wait.min(Duration::from_millis(4));
+                    wait = wait.min(Duration::from_millis((4 << idle.min(5)).min(100)));
                 }
             }
             match &input {
                 Some(rx) => match rx.recv_timeout(wait) {
-                    Ok(ev) => self.handle_input(ev),
-                    Err(RecvTimeoutError::Timeout) => {}
+                    Ok(ev) => {
+                        idle = 0;
+                        self.handle_input(ev);
+                    }
+                    Err(RecvTimeoutError::Timeout) => idle = idle.saturating_add(1),
                     Err(RecvTimeoutError::Disconnected) => return,
                 },
                 None => std::thread::sleep(wait.min(Duration::from_millis(5))),
