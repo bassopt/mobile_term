@@ -66,6 +66,8 @@ impl BuiltinShell {
         env.insert("TERM".into(), "xterm-256color".into());
         env.insert("COLORTERM".into(), "truecolor".into());
         env.insert("CLICOLOR".into(), "1".into());
+        env.insert("TERMINFO".into(), "/usr/share/terminfo".into());
+        env.insert("TERMINFO_DIRS".into(), "/usr/share/terminfo:/lib/terminfo:/etc/terminfo".into());
         env.insert("LANG".into(), "C.UTF-8".into());
         env.insert(
             "PATH".into(),
@@ -74,7 +76,7 @@ impl BuiltinShell {
         let mut aliases = BTreeMap::new();
         aliases.insert("ll".into(), "ls -alF".into());
         aliases.insert("la".into(), "ls -A".into());
-        Self {
+        let mut shell = Self {
             rootfs,
             cwd: PathBuf::from("/root"),
             env,
@@ -88,7 +90,62 @@ impl BuiltinShell {
             history_idx: None,
             esc_buf: Vec::new(),
             exited: false,
+        };
+        shell.source_rc_file("/etc/profile");
+        shell.source_rc_file("/etc/bash.bashrc");
+        shell.source_rc_file("/root/.bashrc");
+        shell
+    }
+
+    /// Source exports and aliases from an rc file (e.g. `/root/.bashrc` or `/root/.zshrc`).
+    fn source_rc_file(&mut self, guest_path: &str) -> bool {
+        let host = self.guest_to_host(&self.resolve_guest(guest_path));
+        let Ok(content) = fs::read_to_string(&host) else {
+            return false;
+        };
+        for raw_line in content.lines() {
+            let line = raw_line.trim();
+            if line.is_empty()
+                || line.starts_with('#')
+                || line.starts_with("if ")
+                || line.starts_with("elif ")
+                || line.starts_with("else")
+                || line.starts_with("fi")
+                || line.starts_with("eval ")
+                || line.starts_with("autoload ")
+                || line.starts_with("setopt ")
+                || line.starts_with("zstyle ")
+            {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("export ") {
+                if let Some((k, v)) = rest.split_once('=') {
+                    let k = k.trim();
+                    let v = unquote(v.trim());
+                    if !k.is_empty() {
+                        self.env.insert(k.to_string(), v);
+                    }
+                }
+            } else if let Some(rest) = line.strip_prefix("alias ") {
+                if let Some((k, v)) = rest.split_once('=') {
+                    let k = k.trim();
+                    let v = unquote(v.trim());
+                    if !k.is_empty() {
+                        // Avoid infinite alias recursion like `alias ls='ls --color=auto'` in BuiltinShell
+                        let first_word = v.split_whitespace().next().unwrap_or("");
+                        if first_word != k {
+                            self.aliases.insert(k.to_string(), v);
+                        }
+                    }
+                }
+            } else if let Some((k, v)) = line.split_once('=') {
+                let k = k.trim();
+                if !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    self.env.insert(k.to_string(), unquote(v.trim()));
+                }
+            }
         }
+        true
     }
 
     pub fn rootfs(&self) -> &RootfsManager {
@@ -504,6 +561,16 @@ impl BuiltinShell {
             "false" => (String::new(), 1, None),
             "bash" | "sh" => self.cmd_subshell(ShellFlavor::Bash, args),
             "zsh" => self.cmd_subshell(ShellFlavor::Zsh, args),
+            "source" | "." => {
+                let Some(path) = args.first() else {
+                    return ("source: filename argument required\n".into(), 2, None);
+                };
+                if self.source_rc_file(path) {
+                    (String::new(), 0, None)
+                } else {
+                    (format!("bash: {path}: No such file or directory\n"), 1, None)
+                }
+            }
             "pwd" => (format!("{}\n", self.cwd.display()), 0, None),
             "whoami" => (
                 format!("{}\n", self.env.get("USER").map(String::as_str).unwrap_or("root")),
@@ -787,8 +854,16 @@ impl BuiltinShell {
                         if Rv64Machine::is_rv64_elf(&bytes) {
                             let mut argv_refs = vec![other];
                             argv_refs.extend(args.iter().map(String::as_str));
-                            match run_rv64_file(self.rootfs.root(), &self.cwd, &bin_host, &argv_refs)
-                            {
+                            let env_owned: Vec<String> =
+                                self.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                            let env_refs: Vec<&str> = env_owned.iter().map(String::as_str).collect();
+                            match run_rv64_file(
+                                self.rootfs.root(),
+                                &self.cwd,
+                                &bin_host,
+                                &argv_refs,
+                                &env_refs,
+                            ) {
                                 Ok((res, out)) => {
                                     return (
                                         String::from_utf8_lossy(&out).into_owned(),
@@ -871,9 +946,11 @@ impl BuiltinShell {
         match flavor {
             ShellFlavor::Bash => {
                 self.env.insert("SHELL".into(), "/bin/bash".into());
+                self.source_rc_file("/root/.bashrc");
             }
             ShellFlavor::Zsh => {
                 self.env.insert("SHELL".into(), "/usr/bin/zsh".into());
+                self.source_rc_file("/root/.zshrc");
             }
         }
         (String::new(), 0, None)
@@ -1852,6 +1929,15 @@ fn system_ram_bytes() -> Option<u64> {
         }
     }
     None
+}
+
+fn unquote(s: &str) -> String {
+    if (s.starts_with('\'') && s.ends_with('\'')) || (s.starts_with('"') && s.ends_with('"')) {
+        if s.len() >= 2 {
+            return s[1..s.len() - 1].to_string();
+        }
+    }
+    s.to_string()
 }
 
 fn to_crlf(s: &str) -> String {

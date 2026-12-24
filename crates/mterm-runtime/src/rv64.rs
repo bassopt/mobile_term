@@ -1866,20 +1866,11 @@ pub fn run_rv64_file(
     cwd: &Path,
     binary: &Path,
     argv: &[&str],
+    envp: &[&str],
 ) -> Result<(ExecResult, Vec<u8>)> {
     let bytes = fs::read(binary)?;
     let mut vm = Rv64Machine::new(rootfs, cwd);
-    vm.load_elf(
-        &bytes,
-        argv,
-        &[
-            "TERM=xterm-256color",
-            "COLORTERM=truecolor",
-            "HOME=/root",
-            "LANG=C.UTF-8",
-            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-        ],
-    )?;
+    vm.load_elf(&bytes, argv, envp)?;
     let res = vm.run(20_000_000)?;
     Ok((res, vm.take_output()))
 }

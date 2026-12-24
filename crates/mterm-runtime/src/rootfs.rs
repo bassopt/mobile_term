@@ -8,6 +8,11 @@ use std::path::{Path, PathBuf};
 use tar::Archive;
 use xz2::read::XzDecoder;
 
+const TERMINFO_XTERM_256COLOR: &[u8] = include_bytes!("../assets/terminfo/xterm-256color");
+const TERMINFO_XTERM: &[u8] = include_bytes!("../assets/terminfo/xterm");
+const TERMINFO_SCREEN_256COLOR: &[u8] = include_bytes!("../assets/terminfo/screen-256color");
+const TERMINFO_DUMB: &[u8] = include_bytes!("../assets/terminfo/dumb");
+
 /// Architecture of the Debian Trixie slim rootfs to download on first launch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RootfsArch {
@@ -97,25 +102,52 @@ impl RootfsManager {
     pub fn ensure_skeleton(&self) -> Result<()> {
         for rel in [
             "bin",
+            "boot",
             "dev",
             "etc/apt/sources.list.d",
             "etc/apt/apt.conf.d",
+            "etc/default",
+            "etc/profile.d",
             "etc/ssh",
             "etc/sudoers.d",
             "home",
+            "lib/terminfo/d",
+            "lib/terminfo/s",
+            "lib/terminfo/x",
+            "media",
+            "mnt",
+            "opt",
             "proc",
             "root/.ssh",
+            "run",
             "sbin",
+            "srv",
             "sys",
             "tmp",
             "usr/bin",
+            "usr/include",
+            "usr/lib",
             "usr/local/bin",
+            "usr/local/lib",
+            "usr/local/sbin",
+            "usr/local/share",
             "usr/sbin",
+            "usr/share/doc",
+            "usr/share/man",
+            "usr/share/terminfo/d",
+            "usr/share/terminfo/s",
+            "usr/share/terminfo/x",
             "var/cache/apt/archives",
             "var/lib/apt/lists",
             "var/lib/dpkg/info",
             "var/lib/dpkg/updates",
+            "var/local",
+            "var/lock",
             "var/log/apt",
+            "var/mail",
+            "var/opt",
+            "var/run",
+            "var/spool",
             "var/tmp",
         ] {
             fs::create_dir_all(self.root.join(rel))?;
@@ -161,6 +193,60 @@ impl RootfsManager {
              \tStrictHostKeyChecking accept-new\n",
         )?;
         self.write_if_missing("etc/resolv.conf", "nameserver 1.1.1.1\nnameserver 8.8.8.8\n")?;
+        self.write_if_missing(
+            "etc/shells",
+            "/bin/sh\n/usr/bin/sh\n/bin/dash\n/usr/bin/dash\n/bin/bash\n/usr/bin/bash\n/bin/zsh\n/usr/bin/zsh\n",
+        )?;
+        self.write_if_missing(
+            "etc/nsswitch.conf",
+            "passwd:         files\ngroup:          files\nshadow:         files\nhosts:          files dns\nnetworks:       files\nprotocols:      db files\nservices:       db files\n",
+        )?;
+        self.write_if_missing("etc/timezone", "UTC\n")?;
+        self.write_if_missing("etc/default/locale", "LANG=C.UTF-8\n")?;
+        self.write_if_missing("etc/locale.gen", "C.UTF-8 UTF-8\nen_US.UTF-8 UTF-8\n")?;
+        self.write_if_missing("etc/fstab", "/dev/rootfs / auto defaults 0 1\n")?;
+        self.write_if_missing("etc/mtab", "/dev/rootfs / ext4 rw,relatime 0 0\n")?;
+        self.write_if_missing(
+            "etc/inputrc",
+            "set input-meta on\nset output-meta on\nset completion-ignore-case on\n",
+        )?;
+        self.write_if_missing(
+            "etc/profile",
+            "export PATH=\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"\n\
+             export TERM=xterm-256color\n\
+             export COLORTERM=truecolor\n\
+             export TERMINFO=/usr/share/terminfo\n\
+             export LANG=C.UTF-8\n",
+        )?;
+        self.write_if_missing(
+            "etc/bash.bashrc",
+            "export TERM=xterm-256color\n\
+             export COLORTERM=truecolor\n\
+             export TERMINFO=/usr/share/terminfo\n\
+             export CLICOLOR=1\n",
+        )?;
+        self.write_if_missing("etc/motd", "Debian GNU/Linux 13 (trixie)\n")?;
+        self.write_if_missing(
+            "proc/version",
+            &format!(
+                "Linux version 6.12.0-trixie (debian@mobileterm) #1 SMP {}\n",
+                self.arch.debian_name()
+            ),
+        )?;
+        self.write_if_missing(
+            "proc/cpuinfo",
+            &format!(
+                "processor\t: 0\nisa\t\t: rv64imafdc\nmmu\t\t: sv39\nmodel name\t: MobileTerm {}\n",
+                self.arch.debian_name()
+            ),
+        )?;
+        self.write_if_missing(
+            "proc/meminfo",
+            "MemTotal:        8388608 kB\nMemFree:         5242880 kB\nMemAvailable:    6291456 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n",
+        )?;
+        self.write_if_missing("proc/uptime", "120.00 110.00\n")?;
+        self.write_if_missing("proc/loadavg", "0.10 0.08 0.05 1/32 1000\n")?;
+        self.write_if_missing("proc/mounts", "/dev/rootfs / ext4 rw,relatime 0 0\n")?;
         self.ensure_trixie_repos()?;
         self.write_if_missing(
             "var/lib/dpkg/status",
@@ -233,6 +319,14 @@ impl RootfsManager {
              alias diff='diff --color=auto'\n\
              alias ip='ip -color=auto'\n",
         )?;
+        self.write_bytes_if_missing("usr/share/terminfo/x/xterm-256color", TERMINFO_XTERM_256COLOR)?;
+        self.write_bytes_if_missing("usr/share/terminfo/x/xterm", TERMINFO_XTERM)?;
+        self.write_bytes_if_missing("usr/share/terminfo/s/screen-256color", TERMINFO_SCREEN_256COLOR)?;
+        self.write_bytes_if_missing("usr/share/terminfo/d/dumb", TERMINFO_DUMB)?;
+        self.write_bytes_if_missing("lib/terminfo/x/xterm-256color", TERMINFO_XTERM_256COLOR)?;
+        self.write_bytes_if_missing("lib/terminfo/x/xterm", TERMINFO_XTERM)?;
+        self.write_bytes_if_missing("lib/terminfo/s/screen-256color", TERMINFO_SCREEN_256COLOR)?;
+        self.write_bytes_if_missing("lib/terminfo/d/dumb", TERMINFO_DUMB)?;
         Ok(())
     }
 
@@ -269,6 +363,17 @@ impl RootfsManager {
     fn write_if_missing(&self, rel: &str, contents: &str) -> Result<()> {
         let p = self.root.join(rel);
         if !p.exists() {
+            fs::write(p, contents)?;
+        }
+        Ok(())
+    }
+
+    fn write_bytes_if_missing(&self, rel: &str, contents: &[u8]) -> Result<()> {
+        let p = self.root.join(rel);
+        if !p.exists() {
+            if let Some(parent) = p.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
             fs::write(p, contents)?;
         }
         Ok(())
