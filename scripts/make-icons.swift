@@ -95,7 +95,7 @@ func backgroundDeep(_ c: CGContext) {
     glow(c, P(330, 300), 600, 0x22C55E, 0.22)
 }
 
-/// Layered GuacaRust-style cards infused with iSH emerald green & Debian crimson accent dot.
+/// Layered GuacaRust-style cards infused with iSH emerald green & crimson accent dot.
 func terminalWindows(_ c: CGContext) {
     let back = rr(148, 188, 560, 430, 86)
     shape(
@@ -115,7 +115,7 @@ func terminalWindows(_ c: CGContext) {
     )
     rim(c, front, 5, 0.52)
 
-    // Window dots: Debian rose, amber, iSH emerald
+    // Window dots: rose, amber, iSH emerald
     for (i, color) in [0xF43F5E, 0xFBBF24, 0x4ADE80].enumerated() {
         c.setFillColor(rgb(color))
         c.fillEllipse(in: CGRect(x: 368 + CGFloat(i) * 52, y: 432, width: 28, height: 28))

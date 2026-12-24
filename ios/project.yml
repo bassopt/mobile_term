@@ -15,8 +15,8 @@ targets:
       path: MobileTerm/Info.plist
       properties:
         CFBundleDisplayName: MobileTerm
-        CFBundleShortVersionString: "0.3.1"
-        CFBundleVersion: "13"
+        CFBundleShortVersionString: "0.3.2"
+        CFBundleVersion: "14"
         UILaunchScreen: {}
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true

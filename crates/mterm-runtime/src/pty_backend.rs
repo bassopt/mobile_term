@@ -1,4 +1,4 @@
-//! Native POSIX PTY backend for Android (`proot` + Debian Trixie slim rootfs) and Unix hosts.
+//! Native POSIX PTY backend for Android (`proot` + Alpine rootfs) and Unix hosts.
 
 #[cfg(all(unix, not(target_os = "ios")))]
 pub mod unix_pty {
@@ -17,7 +17,7 @@ pub mod unix_pty {
     }
 
     impl PtySession {
-        /// Spawn Debian Trixie slim via `proot` inside a freshly allocated PTY.
+        /// Spawn Alpine via `proot` inside a freshly allocated PTY.
         pub fn spawn_proot(
             proot_bin: &Path,
             rootfs: &Path,

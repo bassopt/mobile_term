@@ -17,7 +17,7 @@ use std::sync::Arc;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
-pub const OPENSSH_VERSION: &str = "OpenSSH_9.9p2 Debian-1, russh 0.67 (MobileTerm)";
+pub const OPENSSH_VERSION: &str = "MobileTerm built-in SSH client (russh 0.67)";
 
 #[derive(Debug, Clone)]
 pub struct SshSpec {

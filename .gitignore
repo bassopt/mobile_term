@@ -10,6 +10,6 @@
 signing.properties
 .DS_Store
 
-# Prebuilt Debian images (scripts/build-rootfs.sh); too large for git.
+# Prebuilt Alpine images (scripts/build-rootfs.sh); too large for git.
 ios/MobileTerm/Resources/rootfs-*.tar.xz
 android/app/src/main/assets/rootfs-*.tar.xz

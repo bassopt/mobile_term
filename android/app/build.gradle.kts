@@ -33,8 +33,8 @@ android {
         applicationId = "org.mobileterm.debian"
         minSdk = 35
         targetSdk = 37
-        versionCode = 13
-        versionName = "0.3.1"
+        versionCode = 14
+        versionName = "0.3.2"
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
         }
@@ -65,7 +65,7 @@ android {
         compose = true
     }
 
-    // The bundled Debian image is already compressed.
+    // The bundled Alpine image is already compressed.
     androidResources {
         noCompress += "xz"
     }

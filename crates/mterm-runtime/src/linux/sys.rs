@@ -1690,7 +1690,7 @@ impl Kernel {
             160 => {
                 let host = fs::read_to_string(self.root.join("etc/hostname")).unwrap_or_default();
                 let host = host.trim();
-                let host = if host.is_empty() { "debian-trixie" } else { host };
+                let host = if host.is_empty() { "alpine" } else { host };
                 let fields = ["Linux", host, "6.12.0-mobileterm", "#1 SMP MobileTerm RV64GC", "riscv64", "(none)"];
                 for (i, f) in fields.iter().enumerate() {
                     let mut buf = [0u8; 65];

@@ -823,9 +823,9 @@ mod tests {
     fn osc52_and_bracketed_paste_work() {
         let mut term = terminal(40, 10);
         assert_eq!(term.format_paste_bytes("a\r\nb"), b"a\rb");
-        term.feed_bytes(b"\x1b[?2004h\x1b]52;c;SGVsbG8gRGViaWFuIQ==\x07");
+        term.feed_bytes(b"\x1b[?2004h\x1b]52;c;SGVsbG8gQWxwaW5lIQ==\x07");
         assert!(term.bracketed_paste());
-        assert_eq!(term.drain_clipboard_updates(), vec!["Hello Debian!"]);
+        assert_eq!(term.drain_clipboard_updates(), vec!["Hello Alpine!"]);
         assert_eq!(term.format_paste_bytes("ls -la\n"), b"\x1b[200~ls -la\r\x1b[201~");
     }
 

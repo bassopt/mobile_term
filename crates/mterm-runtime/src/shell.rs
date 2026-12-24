@@ -647,7 +647,7 @@ impl BuiltinShell {
 
             if job.is_some() {
                 if !is_last || redirects.iter().any(|r| r.0 != Redirect::ErrToOut) {
-                    let msg = format!("bash: piping or redirecting `{cmd}` needs the full Debian install (Settings)\r\n");
+                    let msg = format!("bash: piping or redirecting `{cmd}` needs the full Alpine install (Settings)\r\n");
                     return (msg.into_bytes(), 1, None);
                 }
                 shown.push_str(&out_text);

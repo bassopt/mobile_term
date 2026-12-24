@@ -520,7 +520,7 @@ impl RootfsManager {
     }
 }
 
-/// Resolve `debian:trixie-slim` for `arch` to its single layer:
+/// Resolve the image for `arch` to its single layer:
 /// `(blob URL, pull token, digest)`.
 async fn docker_layer(client: &reqwest::Client, arch: &str) -> Result<(String, String, String)> {
     const REPO: &str = "https://registry-1.docker.io/v2/library/alpine";

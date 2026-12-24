@@ -221,7 +221,7 @@ class SessionStore(context: Context) {
 
     private var counter = 1
 
-    /** The Debian image shipped in the APK, unpacked to a file for the installer; null once installed. */
+    /** The Alpine image shipped in the APK, unpacked to a file for the installer; null once installed. */
     @Synchronized
     private fun bundledImage(): String? {
         val arch = if (Build.SUPPORTED_ABIS.firstOrNull() == "arm64-v8a") "arm64" else return null

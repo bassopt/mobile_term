@@ -388,6 +388,10 @@ private fun BarKey(label: String, strong: Boolean = false, onClick: () -> Unit) 
     }
 }
 
+private const val CURSOR_ROOM = 200
+private const val LEFT = 0xff51u
+private const val RIGHT = 0xff53u
+
 @Composable
 private fun KeyboardInput(
     controller: ShellSessionController,
@@ -396,20 +400,38 @@ private fun KeyboardInput(
     alt: Boolean,
     onModifiersUsed: () -> Unit,
 ) {
-    val empty = remember { TextFieldValue("\u200b", TextRange(1)) }
+    // Room on both sides of the cursor, so that sliding along the space bar has
+    // somewhere to move it.
+    val empty = remember { TextFieldValue(" ".repeat(2 * CURSOR_ROOM), TextRange(CURSOR_ROOM)) }
     var value by remember { mutableStateOf(empty) }
+    // The field as last acted on; `value` runs ahead of it while composing.
+    var base by remember { mutableStateOf(empty) }
     val held = remember { mutableMapOf<Int, UInt>() }
     BasicTextField(
         value = value,
         onValueChange = { next ->
             val session = controller.session
-            if (next.composition != null) {
-                value = next
-            } else {
-                val text = next.text.replace("\u200b", "")
-                if (text.isEmpty() && next.text.isEmpty()) {
+            value = next
+            if (next.composition == null) {
+                val before = base.text
+                val after = next.text
+                // What changed, anchored at the old cursor: the filler is all
+                // spaces, so typed spaces could otherwise be matched anywhere.
+                val cursor = base.selection.min
+                val prefix = before.commonPrefixWith(after).length.coerceAtMost(cursor)
+                val suffix = before.commonSuffixWith(after).length
+                    .coerceAtMost(minOf(before.length - cursor, after.length - prefix))
+                val text = after.substring(prefix, after.length - suffix)
+                base = next
+                if (before == after) {
+                    // Only the cursor moved.
+                    if (next.selection.collapsed) {
+                        val moved = next.selection.end - cursor
+                        repeat(abs(moved)) { session?.sendShortcut(listOf(if (moved < 0) LEFT else RIGHT)) }
+                    }
+                } else if (text.isEmpty()) {
                     session?.sendShortcut(listOf(0xff08u))
-                } else if ((control || alt) && text.isNotEmpty()) {
+                } else if (control || alt) {
                     val first = if (control) text.first().lowercaseChar() else text.first()
                     val keysym = if (first == '\n') 0xff0du else first.code.toUInt()
                     session?.sendShortcut(listOfNotNull(CONTROL.takeIf { control }, ALT.takeIf { alt }, keysym))
@@ -417,7 +439,11 @@ private fun KeyboardInput(
                 } else {
                     session?.typeText(text)
                 }
-                value = empty
+                val near = next.selection.min < CURSOR_ROOM / 4 || next.text.length - next.selection.max < CURSOR_ROOM / 4
+                if (before != after || near) {
+                    value = empty
+                    base = empty
+                }
             }
         },
         keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Password),

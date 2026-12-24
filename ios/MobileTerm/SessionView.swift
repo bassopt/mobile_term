@@ -189,7 +189,7 @@ extension ShellSessionController {
     }
 }
 
-private final class TerminalScreen: UIView, UIKeyInput, UIGestureRecognizerDelegate {
+private final class TerminalScreen: UIView, UITextInput, UIGestureRecognizerDelegate {
     private let controller: ShellSessionController
     private let pictureLayer = CALayer()
     private var picture: CGImage?
@@ -199,6 +199,13 @@ private final class TerminalScreen: UIView, UIKeyInput, UIGestureRecognizerDeleg
     var onModifiersUsed: () -> Void = {}
     var onTap: () -> Void = {}
     private var requested = CGSize.zero
+    weak var inputDelegate: UITextInputDelegate?
+    lazy var tokenizer: UITextInputTokenizer = UITextInputStringTokenizer(textInput: self)
+    var markedTextStyle: [NSAttributedString.Key: Any]?
+    /// Text an input method is still composing.
+    private var marked = ""
+    /// Where the space-bar cursor was when it last moved the terminal's.
+    private var floating: CGPoint?
     private let pinch = UIPinchGestureRecognizer()
     private var pinchStart = defaultTerminalTextSize
     var onKeyboardHidden: () -> Void = {}
@@ -340,7 +347,11 @@ private final class TerminalScreen: UIView, UIKeyInput, UIGestureRecognizerDeleg
         return super.resignFirstResponder()
     }
 
+    var spellCheckingType: UITextSpellCheckingType { get { .no } set {} }
+    var inlinePredictionType: UITextInlinePredictionType { get { .no } set {} }
+
     func insertText(_ text: String) {
+        marked = ""
         if control || alt, let scalar = (control ? text.lowercased() : text).unicodeScalars.first, scalar.isASCII {
             let modifiers = [control ? Keysym.control : nil, alt ? Keysym.alt : nil].compactMap { $0 }
             controller.session?.sendShortcut(keysyms: modifiers + [scalar.value == 10 ? Keysym.enter : scalar.value])
@@ -423,4 +434,114 @@ private final class TerminalScreen: UIView, UIKeyInput, UIGestureRecognizerDeleg
         stopRepeating()
         super.pressesCancelled(presses, with: event)
     }
+}
+
+// MARK: Space-bar cursor
+
+/// iOS only turns the space bar into a trackpad for a view that has a document
+/// with a cursor in it. This one is a stand-in: blank, with the cursor always in
+/// the middle. Moving it becomes arrow keys.
+private final class Position: UITextPosition {
+    let offset: Int
+    init(_ offset: Int) { self.offset = min(max(offset, 0), Document.length) }
+}
+
+private final class Range: UITextRange {
+    let from: Position, to: Position
+    init(_ from: Int, _ to: Int) { (self.from, self.to) = (Position(min(from, to)), Position(max(from, to))) }
+    override var start: UITextPosition { from }
+    override var end: UITextPosition { to }
+    override var isEmpty: Bool { from.offset == to.offset }
+}
+
+private enum Document {
+    static let length = 200
+    static let text = String(repeating: " ", count: length)
+}
+
+extension TerminalScreen {
+    func beginFloatingCursor(at point: CGPoint) { floating = point }
+
+    func updateFloatingCursor(at point: CGPoint) {
+        guard var from = floating else { return }
+        // One arrow per step of travel; lines need more, so that a sideways
+        // slide doesn't wander into the shell's history.
+        let column: CGFloat = 9, line: CGFloat = 28
+        while true {
+            let dx = point.x - from.x, dy = point.y - from.y
+            if abs(dx) >= column, abs(dx) / column >= abs(dy) / line {
+                controller.session?.sendShortcut(keysyms: [dx < 0 ? Keysym.left : Keysym.right])
+                from.x += dx < 0 ? -column : column
+            } else if abs(dy) >= line {
+                controller.session?.sendShortcut(keysyms: [dy < 0 ? Keysym.up : Keysym.down])
+                from.y += dy < 0 ? -line : line
+                from.x = point.x
+            } else {
+                break
+            }
+        }
+        floating = from
+    }
+
+    func endFloatingCursor() { floating = nil }
+
+    var selectedTextRange: UITextRange? {
+        get { Range(Document.length / 2, Document.length / 2) }
+        set {}
+    }
+    var markedTextRange: UITextRange? {
+        marked.isEmpty ? nil : Range(Document.length / 2, Document.length / 2 + marked.utf16.count)
+    }
+    func setMarkedText(_ markedText: String?, selectedRange: NSRange) { marked = markedText ?? "" }
+    func unmarkText() {
+        let text = marked
+        if !text.isEmpty { insertText(text) }
+    }
+
+    var beginningOfDocument: UITextPosition { Position(0) }
+    var endOfDocument: UITextPosition { Position(Document.length) }
+
+    func text(in range: UITextRange) -> String? {
+        guard let range = range as? Range else { return nil }
+        return String(Document.text.dropFirst(range.from.offset).prefix(range.to.offset - range.from.offset))
+    }
+    func replace(_ range: UITextRange, withText text: String) { insertText(text) }
+    func textRange(from: UITextPosition, to: UITextPosition) -> UITextRange? {
+        guard let from = from as? Position, let to = to as? Position else { return nil }
+        return Range(from.offset, to.offset)
+    }
+    func position(from: UITextPosition, offset: Int) -> UITextPosition? {
+        guard let from = from as? Position, (0...Document.length).contains(from.offset + offset) else { return nil }
+        return Position(from.offset + offset)
+    }
+    func position(from: UITextPosition, in direction: UITextLayoutDirection, offset: Int) -> UITextPosition? {
+        position(from: from, offset: direction == .left || direction == .up ? -offset : offset)
+    }
+    func compare(_ position: UITextPosition, to other: UITextPosition) -> ComparisonResult {
+        let a = (position as? Position)?.offset ?? 0, b = (other as? Position)?.offset ?? 0
+        return a == b ? .orderedSame : a < b ? .orderedAscending : .orderedDescending
+    }
+    func offset(from: UITextPosition, to: UITextPosition) -> Int {
+        ((to as? Position)?.offset ?? 0) - ((from as? Position)?.offset ?? 0)
+    }
+    func position(within range: UITextRange, farthestIn direction: UITextLayoutDirection) -> UITextPosition? {
+        direction == .left || direction == .up ? range.start : range.end
+    }
+    func characterRange(byExtending position: UITextPosition, in direction: UITextLayoutDirection) -> UITextRange? {
+        guard let position = position as? Position else { return nil }
+        let back = direction == .left || direction == .up
+        return Range(position.offset, back ? 0 : Document.length)
+    }
+    func baseWritingDirection(for position: UITextPosition, in direction: UITextStorageDirection) -> NSWritingDirection {
+        .leftToRight
+    }
+    func setBaseWritingDirection(_ writingDirection: NSWritingDirection, for range: UITextRange) {}
+
+    // The middle of the view, so that the cursor has room to move every way.
+    func caretRect(for position: UITextPosition) -> CGRect { CGRect(x: bounds.midX, y: bounds.midY - 10, width: 2, height: 20) }
+    func firstRect(for range: UITextRange) -> CGRect { caretRect(for: range.start) }
+    func selectionRects(for range: UITextRange) -> [UITextSelectionRect] { [] }
+    func closestPosition(to point: CGPoint) -> UITextPosition? { Position(Document.length / 2) }
+    func closestPosition(to point: CGPoint, within range: UITextRange) -> UITextPosition? { range.start }
+    func characterRange(at point: CGPoint) -> UITextRange? { nil }
 }

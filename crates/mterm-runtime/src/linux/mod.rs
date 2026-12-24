@@ -1,6 +1,6 @@
 //! A small Linux user-space personality on top of the RV64GC interpreter:
 //! processes (`clone`/`execve`/`wait4`), pipes, signals, job control and a
-//! terminal. It is what lets Debian's own `bash`, `zsh`, `nano` and `mc` run
+//! terminal. It is what lets Alpine's own `bash`, `zsh`, `nano` and `mc` run
 //! inside an app sandbox that cannot spawn processes.
 //!
 //! Threads are scheduled cooperatively like processes. TCP and UDP sockets map
