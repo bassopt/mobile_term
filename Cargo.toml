@@ -7,20 +7,27 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 
 [workspace.dependencies]
 anyhow = "1"
 base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 flate2 = "1"
 fontdue = "0.9.5"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 libc = "0.2"
+rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+russh = { version = "0.67", default-features = false, features = [
+    "ring", "flate2", "cipher-aes-gcm", "cipher-aes-ctr", "kex-ecdh", "kex-mlkem", "kex-dh",
+    "key-rsa", "key-ecdsa", "key-encryption",
+] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 tar = "0.4"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }

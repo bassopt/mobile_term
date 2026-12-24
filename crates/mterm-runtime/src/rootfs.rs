@@ -92,23 +92,30 @@ impl RootfsManager {
         self.arch
     }
 
-    /// Ensure the baseline Debian Trixie slim directory layout and `/etc` files exist.
+    /// Ensure the baseline Debian Trixie directory layout and `/etc` files exist.
     /// This runs instantaneously offline so the shell is usable immediately.
     pub fn ensure_skeleton(&self) -> Result<()> {
         for rel in [
             "bin",
             "dev",
             "etc/apt/sources.list.d",
+            "etc/apt/apt.conf.d",
+            "etc/ssh",
+            "etc/sudoers.d",
             "home",
             "proc",
-            "root",
+            "root/.ssh",
+            "sbin",
             "sys",
             "tmp",
             "usr/bin",
             "usr/local/bin",
+            "usr/sbin",
             "var/cache/apt/archives",
-            "var/lib/dpkg",
-            "var/log",
+            "var/lib/apt/lists",
+            "var/lib/dpkg/info",
+            "var/lib/dpkg/updates",
+            "var/log/apt",
             "var/tmp",
         ] {
             fs::create_dir_all(self.root.join(rel))?;
@@ -128,20 +135,56 @@ impl RootfsManager {
         )?;
         self.write_if_missing("etc/debian_version", "13.0\n")?;
         self.write_if_missing("etc/hostname", "debian-trixie\n")?;
-        self.write_if_missing("etc/resolv.conf", "nameserver 1.1.1.1\nnameserver 8.8.8.8\n")?;
         self.write_if_missing(
-            "etc/apt/sources.list.d/debian.sources",
-            "Types: deb\n\
-             URIs: http://deb.debian.org/debian\n\
-             Suites: trixie trixie-updates\n\
-             Components: main\n\
-             Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg\n\n\
-             Types: deb\n\
-             URIs: http://deb.debian.org/debian-security\n\
-             Suites: trixie-security\n\
-             Components: main\n\
-             Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg\n",
+            "etc/hosts",
+            "127.0.0.1\tlocalhost debian-trixie\n::1\t\tlocalhost ip6-localhost ip6-loopback\n",
         )?;
+        self.write_if_missing(
+            "etc/passwd",
+            "root:x:0:0:root:/root:/bin/bash\n\
+             daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n\
+             nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n",
+        )?;
+        self.write_if_missing("etc/group", "root:x:0:\nsudo:x:27:root\nnogroup:x:65534:\n")?;
+        self.write_if_missing(
+            "etc/sudoers",
+            "Defaults\tenv_reset\n\
+             Defaults\tsecure_path=\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"\n\
+             root\tALL=(ALL:ALL) ALL\n\
+             %sudo\tALL=(ALL:ALL) NOPASSWD: ALL\n",
+        )?;
+        self.write_if_missing(
+            "etc/ssh/ssh_config",
+            "Host *\n\
+             \tSendEnv LANG LC_*\n\
+             \tServerAliveInterval 30\n\
+             \tStrictHostKeyChecking accept-new\n",
+        )?;
+        self.write_if_missing("etc/resolv.conf", "nameserver 1.1.1.1\nnameserver 8.8.8.8\n")?;
+        self.ensure_trixie_repos()?;
+        self.write_if_missing(
+            "var/lib/dpkg/status",
+            &default_dpkg_status(self.arch.debian_name()),
+        )?;
+        self.write_if_missing(
+            "usr/local/bin/trixie-setup",
+            "#!/bin/sh\n\
+             set -e\n\
+             apt-get update\n\
+             DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \\\n\
+               sudo openssh-client ca-certificates curl wget nano less procps \\\n\
+               iproute2 net-tools git zsh bash-completion htop tmux\n",
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let script = self.root.join("usr/local/bin/trixie-setup");
+            if let Ok(meta) = fs::metadata(&script) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o755);
+                let _ = fs::set_permissions(&script, perms);
+            }
+        }
         self.write_if_missing(
             "root/.bashrc",
             "export TERM=xterm-256color\n\
@@ -189,6 +232,36 @@ impl RootfsManager {
              alias grep='grep --color=auto'\n\
              alias diff='diff --color=auto'\n\
              alias ip='ip -color=auto'\n",
+        )?;
+        Ok(())
+    }
+
+    fn ensure_trixie_repos(&self) -> Result<()> {
+        let deb822 = "Types: deb\n\
+                      URIs: http://deb.debian.org/debian\n\
+                      Suites: trixie trixie-updates trixie-backports\n\
+                      Components: main contrib non-free non-free-firmware\n\
+                      Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg\n\n\
+                      Types: deb\n\
+                      URIs: http://deb.debian.org/debian-security\n\
+                      Suites: trixie-security\n\
+                      Components: main contrib non-free non-free-firmware\n\
+                      Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg\n";
+        let deb822_path = self.root.join("etc/apt/sources.list.d/debian.sources");
+        let needs_upgrade = match fs::read_to_string(&deb822_path) {
+            Ok(existing) => !existing.contains("non-free-firmware") && existing.contains("deb.debian.org"),
+            Err(_) => true,
+        };
+        if needs_upgrade {
+            fs::write(&deb822_path, deb822)?;
+        }
+        self.write_if_missing(
+            "etc/apt/sources.list",
+            "# Debian 13 (Trixie) repositories\n\
+             deb http://deb.debian.org/debian trixie main contrib non-free non-free-firmware\n\
+             deb http://deb.debian.org/debian trixie-updates main contrib non-free non-free-firmware\n\
+             deb http://deb.debian.org/debian-security trixie-security main contrib non-free non-free-firmware\n\
+             deb http://deb.debian.org/debian trixie-backports main contrib non-free non-free-firmware\n",
         )?;
         Ok(())
     }
@@ -355,4 +428,37 @@ fn dir_size(path: &Path) -> u64 {
         }
     }
     total
+}
+
+fn default_dpkg_status(arch: &str) -> String {
+    let base: &[(&str, &str, &str)] = &[
+        ("apt", "2.9.30", "commandline package manager"),
+        ("base-files", "13.6", "Debian base system miscellaneous files"),
+        ("bash", "5.2.37-1", "GNU Bourne Again SHell"),
+        ("coreutils", "9.5-1", "GNU core utilities (ls, df, du, cp, mv, rm, head, tail, wc, sort, uniq, tr, cut, tee, stat, sha256sum, base64, date)"),
+        ("curl", "8.12.1-2", "command line tool for transferring data with URL syntax"),
+        ("dpkg", "1.22.15", "Debian package management system"),
+        ("findutils", "4.10.0-3", "utilities for finding files--find, xargs"),
+        ("grep", "3.11-4", "GNU grep, egrep and fgrep"),
+        ("gzip", "1.13-1", "GNU compression utilities"),
+        ("openssh-client", "1:9.9p2-1", "secure shell (SSH) client, for secure access to remote machines"),
+        ("procps", "2:4.0.4-7", "utilities for /proc filesystem (ps, free, uptime)"),
+        ("sed", "4.9-2", "GNU stream editor for filtering/transforming text"),
+        ("sudo", "1.9.16p2-1", "Provide limited super user privileges to specific users"),
+        ("tar", "1.35+dfsg-3.1", "GNU version of the tar archiving utility"),
+        ("wget", "1.25.0-2", "retrieves files from the web"),
+        ("zsh", "5.9-8", "shell with lots of features"),
+    ];
+    let mut out = String::new();
+    for (pkg, ver, desc) in base {
+        out.push_str(&format!(
+            "Package: {pkg}\n\
+             Status: install ok installed\n\
+             Priority: standard\n\
+             Architecture: {arch}\n\
+             Version: {ver}\n\
+             Description: {desc}\n\n"
+        ));
+    }
+    out
 }
