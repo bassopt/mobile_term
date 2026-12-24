@@ -1061,52 +1061,59 @@ impl Rv64Machine {
                 const TIOCGWINSZ: u64 = 0x5413;
                 const TIOCSWINSZ: u64 = 0x5414;
                 const FIONREAD: u64 = 0x541b;
+                const FIONBIO: u64 = 0x5421;
+                const FIONCLEX: u64 = 0x5450;
+                const FIOCLEX: u64 = 0x5451;
                 let fd = a0 as i32;
-                let is_tty = matches!(
-                    self.fds.get(&fd),
-                    Some(GuestFd::Stdin | GuestFd::Stdout | GuestFd::Stderr)
-                );
-                if !is_tty {
-                    -25 // ENOTTY
+                if matches!(a1, FIONBIO | FIOCLEX | FIONCLEX) {
+                    if self.fds.contains_key(&fd) { 0 } else { -9 }
                 } else {
-                    match a1 {
-                        TCGETS => {
-                            if a2 != 0 {
-                                self.mem.write_bytes(a2, &self.termios);
+                    let is_tty = matches!(
+                        self.fds.get(&fd),
+                        Some(GuestFd::Stdin | GuestFd::Stdout | GuestFd::Stderr)
+                    );
+                    if !is_tty {
+                        -25 // ENOTTY
+                    } else {
+                        match a1 {
+                            TCGETS => {
+                                if a2 != 0 {
+                                    self.mem.write_bytes(a2, &self.termios);
+                                }
+                                0
                             }
-                            0
-                        }
-                        TCSETS | TCSETSW | TCSETSF => {
-                            if a2 != 0 {
-                                let b = self.mem.read_bytes(a2, self.termios.len());
-                                self.termios.copy_from_slice(&b);
+                            TCSETS | TCSETSW | TCSETSF => {
+                                if a2 != 0 {
+                                    let b = self.mem.read_bytes(a2, self.termios.len());
+                                    self.termios.copy_from_slice(&b);
+                                }
+                                0
                             }
-                            0
-                        }
-                        TIOCGWINSZ => {
-                            if a2 != 0 {
-                                self.mem.store_u16(a2, self.rows);
-                                self.mem.store_u16(a2 + 2, self.cols);
-                                self.mem.store_u16(a2 + 4, 0);
-                                self.mem.store_u16(a2 + 6, 0);
+                            TIOCGWINSZ => {
+                                if a2 != 0 {
+                                    self.mem.store_u16(a2, self.rows);
+                                    self.mem.store_u16(a2 + 2, self.cols);
+                                    self.mem.store_u16(a2 + 4, 0);
+                                    self.mem.store_u16(a2 + 6, 0);
+                                }
+                                0
                             }
-                            0
-                        }
-                        TIOCSWINSZ | TIOCSPGRP => 0,
-                        TIOCGPGRP => {
-                            if a2 != 0 {
-                                self.mem.store_u32(a2, 1000);
+                            TIOCSWINSZ | TIOCSPGRP => 0,
+                            TIOCGPGRP => {
+                                if a2 != 0 {
+                                    self.mem.store_u32(a2, 1000);
+                                }
+                                0
                             }
-                            0
-                        }
-                        FIONREAD => {
-                            self.poll_stdin_nonblocking();
-                            if a2 != 0 {
-                                self.mem.store_u32(a2, self.stdin_buf.len() as u32);
+                            FIONREAD => {
+                                self.poll_stdin_nonblocking();
+                                if a2 != 0 {
+                                    self.mem.store_u32(a2, self.stdin_buf.len() as u32);
+                                }
+                                0
                             }
-                            0
+                            _ => -25,
                         }
-                        _ => -25,
                     }
                 }
             }
@@ -1499,6 +1506,47 @@ impl Rv64Machine {
                     -9
                 }
             }
+            // pselect6(nfds, readfds, writefds, exceptfds, timeout, sigmask)
+            72 => {
+                let nfds = (a0 as usize).min(1024);
+                self.poll_stdin_nonblocking();
+                let wants_stdin = a1 != 0 && nfds > 0 && (self.mem.read_u8(a1) & 1) != 0;
+                if wants_stdin && self.stdin_buf.is_empty() {
+                    if let Some(ref rx) = self.stdin_rx {
+                        if a4 == 0 {
+                            if let Ok(chunk) = rx.recv() {
+                                self.stdin_buf.extend_from_slice(&chunk);
+                            }
+                        } else {
+                            let secs = self.mem.load_u64(a4);
+                            let nanos = self.mem.load_u64(a4 + 8).min(999_999_999);
+                            let dur = std::time::Duration::new(secs.min(5), nanos as u32);
+                            if let Ok(chunk) = rx.recv_timeout(dur) {
+                                self.stdin_buf.extend_from_slice(&chunk);
+                            }
+                        }
+                    }
+                }
+                let mut count = 0i64;
+                if a1 != 0 && nfds > 0 {
+                    let bytes_len = (nfds + 7) / 8;
+                    let mut out = vec![0u8; bytes_len];
+                    if wants_stdin && !self.stdin_buf.is_empty() {
+                        out[0] |= 1;
+                        count += 1;
+                    }
+                    self.mem.write_bytes(a1, &out);
+                }
+                if a2 != 0 && nfds > 0 {
+                    let bytes_len = (nfds + 7) / 8;
+                    self.mem.zero_range(a2, bytes_len);
+                }
+                if a3 != 0 && nfds > 0 {
+                    let bytes_len = (nfds + 7) / 8;
+                    self.mem.zero_range(a3, bytes_len);
+                }
+                count
+            }
             // ppoll(fds, nfds, tmo_p, sigmask, sigsetsize)
             73 => {
                 let nfds = a1.min(64) as usize;
@@ -1615,6 +1663,14 @@ impl Rv64Machine {
                 ) {
                     let mut buf = [0u8; 128];
                     buf[16..20].copy_from_slice(&(0o020666u32).to_le_bytes());
+                    self.mem.write_bytes(a1, &buf);
+                    0
+                } else if matches!(
+                    self.fds.get(&fd),
+                    Some(GuestFd::PipeRead(_) | GuestFd::PipeWrite(_))
+                ) {
+                    let mut buf = [0u8; 128];
+                    buf[16..20].copy_from_slice(&(0o010600u32).to_le_bytes()); // S_IFIFO | 0600
                     self.mem.write_bytes(a1, &buf);
                     0
                 } else if let Some(p) = self.fd_host_path(fd) {

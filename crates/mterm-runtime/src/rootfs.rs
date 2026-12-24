@@ -333,10 +333,13 @@ impl RootfsManager {
         let bashrc = self.root.join("root/.bashrc");
         match fs::read_to_string(&bashrc) {
             Ok(existing) => {
-                let has_color_ps1 = existing.contains("MobileTerm colors")
-                    || existing.contains("\\e[")
-                    || existing.contains("\\033[");
-                if !has_color_ps1 {
+                let has_active_color_ps1 = existing.lines().any(|raw| {
+                    let l = raw.trim();
+                    !l.starts_with('#')
+                        && (l.starts_with("PS1=") || l.starts_with("export PS1="))
+                        && (l.contains("\\e[") || l.contains("\\033[") || l.contains('\x1b'))
+                });
+                if !has_active_color_ps1 {
                     let mut updated = existing;
                     updated.push_str(bash_block);
                     fs::write(&bashrc, updated)?;
