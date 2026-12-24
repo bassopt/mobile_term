@@ -1,5 +1,7 @@
 package org.mobileterm.debian.data
 
+import kotlinx.coroutines.withContext
+import android.os.Build
 import android.content.Context
 import android.graphics.Bitmap
 import android.os.PowerManager
@@ -20,9 +22,10 @@ import kotlinx.coroutines.launch
 import uniffi.mterm_ffi.ProgressCallback
 import uniffi.mterm_ffi.RootfsInfo
 import uniffi.mterm_ffi.SessionCallback
+import org.mobileterm.debian.SharedFolderProvider
 import uniffi.mterm_ffi.TerminalSession
-import uniffi.mterm_ffi.downloadDebianTrixie
-import uniffi.mterm_ffi.resetDebianTrixie
+import uniffi.mterm_ffi.downloadRootfs as downloadImage
+import uniffi.mterm_ffi.resetRootfs as deleteImage
 import uniffi.mterm_ffi.rootfsInfo
 import uniffi.mterm_ffi.setDefaultShell
 
@@ -39,6 +42,8 @@ class ShellSessionController(
     val title: String,
     private val dataDir: String,
     private val prootPath: String?,
+    private val sharedDir: String,
+    private val bundledImage: () -> String?,
     private val density: Float,
     private val powerManager: PowerManager?,
     private val scope: CoroutineScope,
@@ -67,6 +72,7 @@ class ShellSessionController(
         private set
     private var size = 0u to 0u
     private var resizing: Job? = null
+    private var opening: Job? = null
     @Volatile private var generation = 0
     @Volatile private var inBackground = false
     @Volatile private var lastEmitMs = 0L
@@ -80,6 +86,7 @@ class ShellSessionController(
         val wanted = width.coerceAtLeast(320).toUInt() to height.coerceAtLeast(240).toUInt()
         if (wanted == size) return
         size = wanted
+        if (opening?.isActive == true) return
         if (session == null) {
             start()
             return
@@ -98,12 +105,24 @@ class ShellSessionController(
 
     fun start() {
         session?.disconnect()
+        session = null
         _state.value = ShellState.Starting
+        opening?.cancel()
+        opening = scope.launch {
+            // Copying the image out of the APK takes a moment the first time.
+            val image = withContext(Dispatchers.IO) { bundledImage() }
+            open(image)
+        }
+    }
+
+    private fun open(image: String?) {
         val w = size.first.coerceAtLeast(320u)
         val h = size.second.coerceAtLeast(240u)
         session = TerminalSession.open(
             dataDir = dataDir,
             prootPath = prootPath,
+            imagePath = image,
+            sharedDir = sharedDir,
             width = w,
             height = h,
             fontPx = getTextSize() * density,
@@ -116,6 +135,7 @@ class ShellSessionController(
     }
 
     fun close() {
+        opening?.cancel()
         resizing?.cancel()
         resizing = null
         generation++
@@ -197,8 +217,28 @@ class SessionStore(context: Context) {
     private val dataDir = File(appContext.filesDir, "debian").apply { mkdirs() }.absolutePath
     private val prootPath: String? = File(appContext.applicationInfo.nativeLibraryDir, "libproot.so")
         .takeIf { it.isFile }?.absolutePath
+    private val sharedDir = SharedFolderProvider.folder(appContext).absolutePath
 
     private var counter = 1
+
+    /** The Debian image shipped in the APK, unpacked to a file for the installer; null once installed. */
+    @Synchronized
+    private fun bundledImage(): String? {
+        val arch = if (Build.SUPPORTED_ABIS.firstOrNull() == "arm64-v8a") "arm64" else return null
+        val name = "rootfs-$arch.tar.xz"
+        val copy = File(appContext.cacheDir, name)
+        if (rootfsInfo(dataDir).hasNativeBinaries) {
+            copy.delete()
+            return null
+        }
+        if (!copy.isFile) {
+            if (name !in appContext.assets.list("").orEmpty()) return null
+            val part = File(appContext.cacheDir, "$name.part")
+            appContext.assets.open(name).use { input -> part.outputStream().use(input::copyTo) }
+            part.renameTo(copy)
+        }
+        return copy.absolutePath
+    }
 
     private val _sessions = MutableStateFlow<List<ShellSessionController>>(emptyList())
     val sessions: StateFlow<List<ShellSessionController>> = _sessions
@@ -234,9 +274,11 @@ class SessionStore(context: Context) {
     fun newSession(): ShellSessionController {
         val density = appContext.resources.displayMetrics.density
         val controller = ShellSessionController(
-            title = "Debian Trixie ${counter++}",
+            title = "Alpine ${counter++}",
             dataDir = dataDir,
             prootPath = prootPath,
+            sharedDir = sharedDir,
+            bundledImage = ::bundledImage,
             density = density,
             powerManager = powerManager,
             scope = scope,
@@ -301,7 +343,7 @@ class SessionStore(context: Context) {
         val url = customUrl?.trim()?.takeIf { it.isNotEmpty() }
         scope.launch(Dispatchers.IO) {
             try {
-                downloadDebianTrixie(
+                downloadImage(
                     dataDir = dataDir,
                     customUrl = url,
                     callback = object : ProgressCallback {
@@ -314,7 +356,7 @@ class SessionStore(context: Context) {
                     },
                 )
                 _downloadProgress.value = 1f
-                _downloadStage.value = "Debian Trixie slim installed"
+                _downloadStage.value = "Alpine installed"
                 _rootfs.value = rootfsInfo(dataDir)
             } catch (e: Exception) {
                 _downloadError.value = e.message ?: "Download failed"
@@ -326,7 +368,7 @@ class SessionStore(context: Context) {
 
     fun resetRootfs() {
         scope.launch(Dispatchers.IO) {
-            runCatching { resetDebianTrixie(dataDir) }
+            runCatching { deleteImage(dataDir) }
             _rootfs.value = rootfsInfo(dataDir)
         }
     }

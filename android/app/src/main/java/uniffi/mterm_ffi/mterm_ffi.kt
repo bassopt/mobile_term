@@ -837,7 +837,7 @@ internal interface UniffiLib : Library {
     ): Pointer
     fun uniffi_mterm_ffi_fn_free_terminalsession(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
-    fun uniffi_mterm_ffi_fn_constructor_terminalsession_open(`dataDir`: RustBuffer.ByValue,`prootPath`: RustBuffer.ByValue,`width`: Int,`height`: Int,`fontPx`: Float,`callback`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    fun uniffi_mterm_ffi_fn_constructor_terminalsession_open(`dataDir`: RustBuffer.ByValue,`prootPath`: RustBuffer.ByValue,`imagePath`: RustBuffer.ByValue,`sharedDir`: RustBuffer.ByValue,`width`: Int,`height`: Int,`fontPx`: Float,`callback`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Pointer
     fun uniffi_mterm_ffi_fn_method_terminalsession_disconnect(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
@@ -861,9 +861,9 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_mterm_ffi_fn_init_callback_vtable_sessioncallback(`vtable`: UniffiVTableCallbackInterfaceSessionCallback,
     ): Unit
-    fun uniffi_mterm_ffi_fn_func_download_debian_trixie(`dataDir`: RustBuffer.ByValue,`customUrl`: RustBuffer.ByValue,`callback`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    fun uniffi_mterm_ffi_fn_func_download_rootfs(`dataDir`: RustBuffer.ByValue,`customUrl`: RustBuffer.ByValue,`callback`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
-    fun uniffi_mterm_ffi_fn_func_reset_debian_trixie(`dataDir`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    fun uniffi_mterm_ffi_fn_func_reset_rootfs(`dataDir`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_mterm_ffi_fn_func_rootfs_info(`dataDir`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -981,9 +981,9 @@ internal interface UniffiLib : Library {
     ): Unit
     fun ffi_mterm_ffi_rust_future_complete_void(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
-    fun uniffi_mterm_ffi_checksum_func_download_debian_trixie(
+    fun uniffi_mterm_ffi_checksum_func_download_rootfs(
     ): Short
-    fun uniffi_mterm_ffi_checksum_func_reset_debian_trixie(
+    fun uniffi_mterm_ffi_checksum_func_reset_rootfs(
     ): Short
     fun uniffi_mterm_ffi_checksum_func_rootfs_info(
     ): Short
@@ -1038,10 +1038,10 @@ private fun uniffiCheckContractApiVersion(lib: UniffiLib) {
 
 @Suppress("UNUSED_PARAMETER")
 private fun uniffiCheckApiChecksums(lib: UniffiLib) {
-    if (lib.uniffi_mterm_ffi_checksum_func_download_debian_trixie() != 18724.toShort()) {
+    if (lib.uniffi_mterm_ffi_checksum_func_download_rootfs() != 36268.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_mterm_ffi_checksum_func_reset_debian_trixie() != 2237.toShort()) {
+    if (lib.uniffi_mterm_ffi_checksum_func_reset_rootfs() != 58494.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_mterm_ffi_checksum_func_rootfs_info() != 34662.toShort()) {
@@ -1077,7 +1077,7 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_mterm_ffi_checksum_method_terminalsession_type_text() != 12982.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_mterm_ffi_checksum_constructor_terminalsession_open() != 11889.toShort()) {
+    if (lib.uniffi_mterm_ffi_checksum_constructor_terminalsession_open() != 36467.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_mterm_ffi_checksum_method_progresscallback_on_progress() != 42029.toShort()) {
@@ -1705,11 +1705,11 @@ open class TerminalSession: Disposable, AutoCloseable, TerminalSessionInterface 
 
     
     companion object {
-         fun `open`(`dataDir`: kotlin.String, `prootPath`: kotlin.String?, `width`: kotlin.UInt, `height`: kotlin.UInt, `fontPx`: kotlin.Float, `callback`: SessionCallback): TerminalSession {
+         fun `open`(`dataDir`: kotlin.String, `prootPath`: kotlin.String?, `imagePath`: kotlin.String?, `sharedDir`: kotlin.String?, `width`: kotlin.UInt, `height`: kotlin.UInt, `fontPx`: kotlin.Float, `callback`: SessionCallback): TerminalSession {
             return FfiConverterTypeTerminalSession.lift(
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_mterm_ffi_fn_constructor_terminalsession_open(
-        FfiConverterString.lower(`dataDir`),FfiConverterOptionalString.lower(`prootPath`),FfiConverterUInt.lower(`width`),FfiConverterUInt.lower(`height`),FfiConverterFloat.lower(`fontPx`),FfiConverterTypeSessionCallback.lower(`callback`),_status)
+        FfiConverterString.lower(`dataDir`),FfiConverterOptionalString.lower(`prootPath`),FfiConverterOptionalString.lower(`imagePath`),FfiConverterOptionalString.lower(`sharedDir`),FfiConverterUInt.lower(`width`),FfiConverterUInt.lower(`height`),FfiConverterFloat.lower(`fontPx`),FfiConverterTypeSessionCallback.lower(`callback`),_status)
 }
     )
     }
@@ -2154,19 +2154,19 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
         }
     }
 }
-    @Throws(FfiException::class) fun `downloadDebianTrixie`(`dataDir`: kotlin.String, `customUrl`: kotlin.String?, `callback`: ProgressCallback)
+    @Throws(FfiException::class) fun `downloadRootfs`(`dataDir`: kotlin.String, `customUrl`: kotlin.String?, `callback`: ProgressCallback)
         = 
     uniffiRustCallWithError(FfiException) { _status ->
-    UniffiLib.INSTANCE.uniffi_mterm_ffi_fn_func_download_debian_trixie(
+    UniffiLib.INSTANCE.uniffi_mterm_ffi_fn_func_download_rootfs(
         FfiConverterString.lower(`dataDir`),FfiConverterOptionalString.lower(`customUrl`),FfiConverterTypeProgressCallback.lower(`callback`),_status)
 }
     
     
 
-    @Throws(FfiException::class) fun `resetDebianTrixie`(`dataDir`: kotlin.String)
+    @Throws(FfiException::class) fun `resetRootfs`(`dataDir`: kotlin.String)
         = 
     uniffiRustCallWithError(FfiException) { _status ->
-    UniffiLib.INSTANCE.uniffi_mterm_ffi_fn_func_reset_debian_trixie(
+    UniffiLib.INSTANCE.uniffi_mterm_ffi_fn_func_reset_rootfs(
         FfiConverterString.lower(`dataDir`),_status)
 }
     

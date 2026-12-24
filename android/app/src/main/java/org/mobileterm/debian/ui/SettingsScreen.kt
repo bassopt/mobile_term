@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -57,7 +58,7 @@ fun SettingsScreen(store: SessionStore, onBack: () -> Unit) {
             TextButton(onClick = onBack) { Text("Done") }
         }
 
-        Text("Debian Trixie Slim", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.secondary)
+        Text("Alpine Linux", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.secondary)
         Text("OS: ${rootfs.osRelease}")
         Text("Architecture: ${rootfs.arch}")
         Text("Binaries: ${if (rootfs.hasNativeBinaries) "Installed" else "Skeleton only"}")
@@ -66,7 +67,7 @@ fun SettingsScreen(store: SessionStore, onBack: () -> Unit) {
         OutlinedTextField(
             value = customUrl,
             onValueChange = { customUrl = it },
-            label = { Text("Custom rootfs tarball URL (optional)") },
+            label = { Text("Custom rootfs tarball URL (optional, https)") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
@@ -76,12 +77,27 @@ fun SettingsScreen(store: SessionStore, onBack: () -> Unit) {
             stage?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
         } else {
             Button(onClick = { store.downloadRootfs(customUrl) }) {
-                Text("Download Debian Trixie slim")
+                Text("Download plain Alpine (no extra tools)")
             }
         }
         error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-        OutlinedButton(enabled = !downloading, onClick = { store.resetRootfs() }) {
+        var confirmReset by remember { mutableStateOf(false) }
+        OutlinedButton(enabled = !downloading, onClick = { confirmReset = true }) {
             Text("Reset rootfs")
+        }
+        if (confirmReset) {
+            AlertDialog(
+                onDismissRequest = { confirmReset = false },
+                title = { Text("Reset rootfs?") },
+                text = { Text("This permanently deletes Alpine, installed packages and your files, including /root and /home.") },
+                confirmButton = {
+                    TextButton(onClick = {
+                        confirmReset = false
+                        store.resetRootfs()
+                    }) { Text("Delete everything", color = MaterialTheme.colorScheme.error) }
+                },
+                dismissButton = { TextButton(onClick = { confirmReset = false }) { Text("Cancel") } },
+            )
         }
 
         HorizontalDivider()

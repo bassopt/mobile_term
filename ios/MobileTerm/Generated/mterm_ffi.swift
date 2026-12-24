@@ -616,11 +616,13 @@ open class TerminalSession:
     }
 
     
-public static func `open`(dataDir: String, prootPath: String?, width: UInt32, height: UInt32, fontPx: Float, callback: SessionCallback) -> TerminalSession {
+public static func `open`(dataDir: String, prootPath: String?, imagePath: String?, sharedDir: String?, width: UInt32, height: UInt32, fontPx: Float, callback: SessionCallback) -> TerminalSession {
     return try!  FfiConverterTypeTerminalSession.lift(try! rustCall() {
     uniffi_mterm_ffi_fn_constructor_terminalsession_open(
         FfiConverterString.lower(dataDir),
         FfiConverterOptionString.lower(prootPath),
+        FfiConverterOptionString.lower(imagePath),
+        FfiConverterOptionString.lower(sharedDir),
         FfiConverterUInt32.lower(width),
         FfiConverterUInt32.lower(height),
         FfiConverterFloat.lower(fontPx),
@@ -1315,16 +1317,16 @@ fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
         return seq
     }
 }
-public func downloadDebianTrixie(dataDir: String, customUrl: String?, callback: ProgressCallback)throws  {try rustCallWithError(FfiConverterTypeFfiError.lift) {
-    uniffi_mterm_ffi_fn_func_download_debian_trixie(
+public func downloadRootfs(dataDir: String, customUrl: String?, callback: ProgressCallback)throws  {try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_mterm_ffi_fn_func_download_rootfs(
         FfiConverterString.lower(dataDir),
         FfiConverterOptionString.lower(customUrl),
         FfiConverterCallbackInterfaceProgressCallback.lower(callback),$0
     )
 }
 }
-public func resetDebianTrixie(dataDir: String)throws  {try rustCallWithError(FfiConverterTypeFfiError.lift) {
-    uniffi_mterm_ffi_fn_func_reset_debian_trixie(
+public func resetRootfs(dataDir: String)throws  {try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_mterm_ffi_fn_func_reset_rootfs(
         FfiConverterString.lower(dataDir),$0
     )
 }
@@ -1359,10 +1361,10 @@ private var initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
-    if (uniffi_mterm_ffi_checksum_func_download_debian_trixie() != 18724) {
+    if (uniffi_mterm_ffi_checksum_func_download_rootfs() != 36268) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_mterm_ffi_checksum_func_reset_debian_trixie() != 2237) {
+    if (uniffi_mterm_ffi_checksum_func_reset_rootfs() != 58494) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_mterm_ffi_checksum_func_rootfs_info() != 34662) {
@@ -1398,7 +1400,7 @@ private var initializationResult: InitializationResult = {
     if (uniffi_mterm_ffi_checksum_method_terminalsession_type_text() != 12982) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_mterm_ffi_checksum_constructor_terminalsession_open() != 11889) {
+    if (uniffi_mterm_ffi_checksum_constructor_terminalsession_open() != 36467) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_mterm_ffi_checksum_method_progresscallback_on_progress() != 42029) {

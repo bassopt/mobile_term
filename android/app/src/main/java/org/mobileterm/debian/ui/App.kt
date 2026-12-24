@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -35,6 +36,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.dp
 import org.mobileterm.debian.data.SessionStore
 import org.mobileterm.debian.data.ShellState
@@ -58,11 +60,17 @@ fun App(store: SessionStore, onKeepScreenAwake: (Boolean) -> Unit) = Surface(Mod
         onKeepScreenAwake(keepAwake && active != null)
     }
 
-    BoxWithConstraints(Modifier.fillMaxSize()) {
+    var settings by rememberSaveable { mutableStateOf(false) }
+    var showList by rememberSaveable { mutableStateOf(false) }
+    // The shell list on a phone keeps its own colour behind the system bars too.
+    val listOnly = LocalConfiguration.current.screenWidthDp < 700 && !settings && (active == null || showList)
+
+    // Screen edges and the keyboard are handled here, on a node that outlives
+    // layout changes: screens rebuilt by a rotation kept the old insets. The
+    // padding helpers further down see these insets as already consumed.
+    BoxWithConstraints(Modifier.fillMaxSize().background(if (listOnly) SidebarBg else Color.Black).safeDrawingPadding()) {
         val wide = maxWidth >= 700.dp
-        var settings by rememberSaveable { mutableStateOf(false) }
         var hidden by rememberSaveable { mutableStateOf(true) }
-        var showList by rememberSaveable { mutableStateOf(false) }
 
         @Composable
         fun Sidebar(modifier: Modifier) = Column(modifier.background(SidebarBg).statusBarsPadding()) {
@@ -141,7 +149,7 @@ fun App(store: SessionStore, onKeepScreenAwake: (Boolean) -> Unit) = Surface(Mod
             } else {
                 Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("No shell open")
-                    Button(onClick = { store.newSession() }) { Text("New Debian Trixie Shell") }
+                    Button(onClick = { store.newSession() }) { Text("New Alpine Shell") }
                 }
             }
         }

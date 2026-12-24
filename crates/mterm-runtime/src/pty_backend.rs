@@ -3,15 +3,17 @@
 #[cfg(all(unix, not(target_os = "ios")))]
 pub mod unix_pty {
     use anyhow::{bail, Context, Result};
-    use std::ffi::CString;
+    use crate::vfs;
     use std::fs::File;
-    use std::io::{Read, Write};
-    use std::os::fd::{FromRawFd, RawFd};
+    use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+    use std::os::unix::process::CommandExt;
     use std::path::Path;
+    use std::process::{Child, Command};
+    use std::time::Duration;
 
     pub struct PtySession {
-        master_fd: RawFd,
-        child_pid: libc::pid_t,
+        master: File,
+        child: Option<Child>,
     }
 
     impl PtySession {
@@ -19,132 +21,91 @@ pub mod unix_pty {
         pub fn spawn_proot(
             proot_bin: &Path,
             rootfs: &Path,
+            shared: Option<&Path>,
             login_shell: &str,
             cols: u16,
             rows: u16,
         ) -> Result<(Self, File, File)> {
             let mut master: RawFd = -1;
             let mut slave: RawFd = -1;
-            let mut ws = libc::winsize {
-                ws_row: rows,
-                ws_col: cols,
-                ws_xpixel: 0,
-                ws_ypixel: 0,
-            };
+            let mut ws = libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
             let rc = unsafe {
-                libc::openpty(
-                    &mut master,
-                    &mut slave,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    &mut ws,
-                )
+                libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &mut ws)
             };
             if rc != 0 {
                 bail!("openpty failed: {}", std::io::Error::last_os_error());
             }
+            unsafe { libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC) };
+            // Owned from here on, so that errors close them.
+            let (master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
 
-            let proot_c = CString::new(proot_bin.to_string_lossy().as_ref())?;
-            let rootfs_s = rootfs.to_string_lossy().to_string();
-            let tmp_bind = format!("{rootfs_s}/tmp:/tmp");
-            let args_vec = [
-                proot_bin.to_string_lossy().to_string(),
-                "-0".into(),
-                "--link2symlink".into(),
-                "-r".into(),
-                rootfs_s,
-                "-b".into(),
-                "/dev".into(),
-                "-b".into(),
-                "/proc".into(),
-                "-b".into(),
-                "/sys".into(),
-                "-b".into(),
-                tmp_bind,
-                "-w".into(),
-                "/root".into(),
-                "/usr/bin/env".into(),
-                "-i".into(),
-                "HOME=/root".into(),
-                "TERM=xterm-256color".into(),
-                "COLORTERM=truecolor".into(),
-                "CLICOLOR=1".into(),
-                "LANG=C.UTF-8".into(),
-                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
-                if rootfs.join(login_shell.trim_start_matches('/')).exists() {
-                    login_shell.to_string()
-                } else {
-                    "/bin/bash".into()
-                },
-                "-l".into(),
-            ];
-            let c_args: Vec<CString> = args_vec
-                .iter()
-                .map(|s| CString::new(s.as_str()).context("NUL in arg"))
-                .collect::<Result<_>>()?;
-            let mut argv_ptrs: Vec<*const libc::c_char> =
-                c_args.iter().map(|s| s.as_ptr()).collect();
-            argv_ptrs.push(std::ptr::null());
+            let shell = if vfs::host_path(rootfs, "/", login_shell).is_file() { login_shell } else { "/bin/bash" };
+            let tmp = rootfs.join("tmp");
+            // proot's own scratch files; apps have no /tmp on Android.
+            let proot_tmp = rootfs.with_extension("proot-tmp");
+            std::fs::create_dir_all(&tmp)?;
+            std::fs::create_dir_all(&proot_tmp)?;
 
-            let pid = unsafe { libc::fork() };
-            if pid < 0 {
-                unsafe {
-                    libc::close(master);
-                    libc::close(slave);
-                }
-                bail!("fork failed: {}", std::io::Error::last_os_error());
+            let mut command = Command::new(proot_bin);
+            if let Some(shared) = shared {
+                command.arg("-b").arg(format!("{}:{}", shared.display(), crate::rootfs::SHARED_DIR));
             }
-            if pid == 0 {
-                unsafe {
-                    libc::close(master);
-                    libc::setsid();
-                    #[cfg(target_os = "linux")]
-                    libc::ioctl(slave, libc::TIOCSCTTY as _, 0);
-                    #[cfg(target_os = "macos")]
-                    libc::ioctl(slave, libc::TIOCSCTTY as _, 0);
-                    libc::dup2(slave, 0);
-                    libc::dup2(slave, 1);
-                    libc::dup2(slave, 2);
-                    if slave > 2 {
-                        libc::close(slave);
+            command
+                .env("PROOT_TMP_DIR", &proot_tmp)
+                // Apps may only execute files that shipped with them.
+                .env("PROOT_LOADER", proot_bin.with_file_name("libproot-loader.so"))
+                .args(["-0", "--link2symlink", "--kill-on-exit", "--sysvipc", "-r"])
+                .arg(rootfs)
+                .args(["-b", "/dev", "-b", "/proc", "-b", "/sys", "-b"])
+                .arg(format!("{}:/dev/shm", tmp.display()))
+                .args(["-w", "/root", "/usr/bin/env", "-i"])
+                .args([
+                    "HOME=/root",
+                    "USER=root",
+                    "LOGNAME=root",
+                    "TERM=xterm-256color",
+                    "COLORTERM=truecolor",
+                    "LANG=C.UTF-8",
+                    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                ])
+                .arg(format!("SHELL={shell}"))
+                .args([shell, "-l"])
+                .stdin(slave.try_clone()?)
+                .stdout(slave.try_clone()?)
+                .stderr(slave);
+            unsafe {
+                // Make the PTY the controlling terminal, for job control and Ctrl+C.
+                command.pre_exec(|| {
+                    if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
                     }
-                    libc::execv(proot_c.as_ptr(), argv_ptrs.as_ptr());
-                    libc::_exit(127);
-                }
+                    Ok(())
+                });
             }
-
-            unsafe { libc::close(slave) };
-            let dup_fd = unsafe { libc::dup(master) };
-            let reader = unsafe { File::from_raw_fd(master) };
-            let writer = unsafe { File::from_raw_fd(dup_fd) };
-            Ok((Self { master_fd: master, child_pid: pid }, reader, writer))
+            let child = command.spawn().context("could not run proot")?;
+            let reader = master.try_clone()?;
+            let writer = master.try_clone()?;
+            Ok((Self { master, child: Some(child) }, reader, writer))
         }
 
         pub fn resize(&self, cols: u16, rows: u16) {
-            let ws = libc::winsize {
-                ws_row: rows,
-                ws_col: cols,
-                ws_xpixel: 0,
-                ws_ypixel: 0,
-            };
+            let ws = libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
             unsafe {
-                libc::ioctl(self.master_fd, libc::TIOCSWINSZ as _, &ws);
-            }
-        }
-
-        pub fn terminate(&self) {
-            unsafe {
-                libc::kill(self.child_pid, libc::SIGHUP);
-                libc::kill(self.child_pid, libc::SIGTERM);
+                libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ as _, &ws);
             }
         }
     }
 
-    pub fn read_chunk(reader: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
-        reader.read(buf)
-    }
-
-    pub fn write_all(writer: &mut File, data: &[u8]) -> std::io::Result<()> {
-        writer.write_all(data)
+    impl Drop for PtySession {
+        fn drop(&mut self) {
+            let Some(mut child) = self.child.take() else { return };
+            std::thread::spawn(move || {
+                // An exited but unreaped child still holds its pid, so this is safe.
+                unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGHUP) };
+                std::thread::sleep(Duration::from_millis(500));
+                let _ = child.kill();
+                let _ = child.wait();
+            });
+        }
     }
 }

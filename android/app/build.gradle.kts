@@ -33,8 +33,8 @@ android {
         applicationId = "org.mobileterm.debian"
         minSdk = 35
         targetSdk = 37
-        versionCode = 11
-        versionName = "0.2.9"
+        versionCode = 12
+        versionName = "0.3.0"
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
         }
@@ -63,6 +63,16 @@ android {
 
     buildFeatures {
         compose = true
+    }
+
+    // The bundled Debian image is already compressed.
+    androidResources {
+        noCompress += "xz"
+    }
+
+    // proot and its loader are executed as programs, so they must be unpacked to disk.
+    packaging {
+        jniLibs.useLegacyPackaging = true
     }
 
     compileOptions {

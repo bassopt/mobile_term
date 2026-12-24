@@ -1,19 +1,16 @@
-//! Debian 13 (Trixie) slim rootfs provisioning, metadata initialization, and extraction.
+//! Alpine Linux rootfs provisioning, metadata initialization, and extraction.
 
 use anyhow::{bail, Context, Result};
 use flate2::read::GzDecoder;
+use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use tar::Archive;
 use xz2::read::XzDecoder;
 
-const TERMINFO_XTERM_256COLOR: &[u8] = include_bytes!("../assets/terminfo/xterm-256color");
-const TERMINFO_XTERM: &[u8] = include_bytes!("../assets/terminfo/xterm");
-const TERMINFO_SCREEN_256COLOR: &[u8] = include_bytes!("../assets/terminfo/screen-256color");
-const TERMINFO_DUMB: &[u8] = include_bytes!("../assets/terminfo/dumb");
 
-/// Architecture of the Debian Trixie slim rootfs to download on first launch.
+/// Architecture of the Alpine rootfs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RootfsArch {
     Arm64,
@@ -21,28 +18,28 @@ pub enum RootfsArch {
     Riscv64,
 }
 
+/// Where the default rootfs comes from, as shown in Settings.
+/// Where the folder shared with the host appears inside Alpine.
+pub const SHARED_DIR: &str = "/mnt/shared";
+const SHARED_NOTE: &str = "Files placed in this folder appear in Alpine at /mnt/shared (also ~/shared).\n";
+pub const DEFAULT_SOURCE: &str = "docker.io/library/alpine:3.25";
+const IMAGE_TAG: &str = "3.25";
+
 impl RootfsArch {
-    /// Best-fit Debian Trixie slim architecture for the current target platform.
+    /// Android runs its own architecture natively under proot. Everywhere else,
+    /// programs run in the built-in RV64 emulator.
     pub fn for_current_platform() -> Self {
-        #[cfg(target_os = "ios")]
-        {
-            Self::Riscv64
-        }
-        #[cfg(all(not(target_os = "ios"), target_arch = "aarch64"))]
-        {
+        if cfg!(all(target_os = "android", target_arch = "aarch64")) {
             Self::Arm64
-        }
-        #[cfg(all(not(target_os = "ios"), target_arch = "x86_64"))]
-        {
+        } else if cfg!(all(target_os = "android", target_arch = "x86_64")) {
             Self::Amd64
-        }
-        #[cfg(all(not(target_os = "ios"), not(any(target_arch = "aarch64", target_arch = "x86_64"))))]
-        {
+        } else {
             Self::Riscv64
         }
     }
 
-    pub fn debian_name(self) -> &'static str {
+    /// The architecture as Docker images name it.
+    pub fn oci_name(self) -> &'static str {
         match self {
             Self::Arm64 => "arm64",
             Self::Amd64 => "amd64",
@@ -50,13 +47,12 @@ impl RootfsArch {
         }
     }
 
-    /// Official / community-maintained Debian 13 Trixie slim rootfs tarball URLs.
-    /// Users can also override the URL in Settings if they host a custom mirror.
-    pub fn default_tarball_url(self) -> &'static str {
+    /// The architecture as `uname -m` names it.
+    pub fn machine(self) -> &'static str {
         match self {
-            Self::Arm64 => "https://github.com/termux/proot-distro/releases/download/v4.29.0/debian-trixie-aarch64-pd-v4.29.0.tar.xz",
-            Self::Amd64 => "https://github.com/termux/proot-distro/releases/download/v4.29.0/debian-trixie-x86_64-pd-v4.29.0.tar.xz",
-            Self::Riscv64 => "https://github.com/termux/proot-distro/releases/download/v4.29.0/debian-trixie-riscv64-pd-v4.29.0.tar.xz",
+            Self::Arm64 => "aarch64",
+            Self::Amd64 => "x86_64",
+            Self::Riscv64 => "riscv64",
         }
     }
 }
@@ -71,7 +67,7 @@ pub struct RootfsStatus {
     pub disk_bytes: u64,
 }
 
-/// Manages `<data_dir>/rootfs/debian-trixie-slim`.
+/// Manages `<data_dir>/rootfs/alpine`.
 #[derive(Debug, Clone)]
 pub struct RootfsManager {
     root: PathBuf,
@@ -80,13 +76,43 @@ pub struct RootfsManager {
 
 impl RootfsManager {
     pub fn new(data_dir: impl AsRef<Path>) -> Self {
-        let root = data_dir.as_ref().join("rootfs").join("debian-trixie-slim");
-        Self { root, arch: RootfsArch::for_current_platform() }
+        let manager = Self::with_arch(data_dir, RootfsArch::for_current_platform());
+        manager.adopt_debian();
+        manager
     }
 
     pub fn with_arch(data_dir: impl AsRef<Path>, arch: RootfsArch) -> Self {
-        let root = data_dir.as_ref().join("rootfs").join("debian-trixie-slim");
-        Self { root, arch }
+        Self { root: data_dir.as_ref().join("rootfs").join("alpine"), arch }
+    }
+
+    /// Earlier versions installed Debian. Move it to where Alpine goes, so that
+    /// installing Alpine keeps `/root` and `/home` and removes the rest.
+    fn adopt_debian(&self) {
+        let old = self.root.with_file_name("debian-trixie-slim");
+        if !self.root.exists() && fs::rename(&old, &self.root).is_ok() {
+            let _ = fs::remove_file(old.with_extension("ready"));
+            // Completion caches of the old system.
+            for name in [".zcompdump", ".zcompdump.zwc"] {
+                let _ = fs::remove_file(self.root.join("root").join(name));
+            }
+        }
+    }
+
+    /// Show the host directory the user can reach from the system's file app
+    /// at [`SHARED_DIR`], with a `~/shared` shortcut to it.
+    pub fn share(&self, host: &Path) -> Result<()> {
+        fs::create_dir_all(host)?;
+        // iOS only lists an app's folder in Files once there is something in it.
+        if fs::read_dir(host)?.next().is_none() {
+            fs::write(host.join("Read me.txt"), SHARED_NOTE)?;
+        }
+        fs::create_dir_all(crate::vfs::host_path(&self.root, "/", SHARED_DIR))?;
+        let shortcut = crate::vfs::link_path(&self.root, "/", "/root/shared");
+        if shortcut.symlink_metadata().is_err() && shortcut.parent().is_some_and(Path::is_dir) {
+            std::os::unix::fs::symlink(SHARED_DIR, shortcut)?;
+        }
+        crate::vfs::mount(&self.root, SHARED_DIR, host);
+        Ok(())
     }
 
     pub fn root(&self) -> &Path {
@@ -97,180 +123,37 @@ impl RootfsManager {
         self.arch
     }
 
-    /// Ensure the baseline Debian Trixie directory layout and `/etc` files exist.
-    /// This runs instantaneously offline so the shell is usable immediately.
+    fn marker(&self) -> PathBuf {
+        self.root.with_extension("ready")
+    }
+
+    /// Create the starter directory layout and `/etc` files, once, for the
+    /// built-in shell. The user owns the tree afterwards: nothing they delete
+    /// comes back.
     pub fn ensure_skeleton(&self) -> Result<()> {
-        for rel in [
-            "bin",
-            "boot",
-            "dev",
-            "etc/apt/sources.list.d",
-            "etc/apt/apt.conf.d",
-            "etc/default",
-            "etc/profile.d",
-            "etc/ssh",
-            "etc/sudoers.d",
-            "home",
-            "lib/terminfo/d",
-            "lib/terminfo/s",
-            "lib/terminfo/x",
-            "media",
-            "mnt",
-            "opt",
-            "proc",
-            "root/.ssh",
-            "run",
-            "sbin",
-            "srv",
-            "sys",
-            "tmp",
-            "usr/bin",
-            "usr/include",
-            "usr/lib",
-            "usr/local/bin",
-            "usr/local/lib",
-            "usr/local/sbin",
-            "usr/local/share",
-            "usr/sbin",
-            "usr/share/doc",
-            "usr/share/man",
-            "usr/share/terminfo/d",
-            "usr/share/terminfo/s",
-            "usr/share/terminfo/x",
-            "var/cache/apt/archives",
-            "var/lib/apt/lists",
-            "var/lib/dpkg/info",
-            "var/lib/dpkg/updates",
-            "var/local",
-            "var/lock",
-            "var/log/apt",
-            "var/mail",
-            "var/opt",
-            "var/run",
-            "var/spool",
-            "var/tmp",
-        ] {
+        if self.marker().exists() && self.root.join("etc").exists() {
+            return Ok(());
+        }
+        // A real install needs no starter files.
+        if self.has_native_binaries() || self.has_guest_shell() {
+            fs::write(self.marker(), b"")?;
+            return Ok(());
+        }
+        for rel in ["bin", "etc", "home", "root/.ssh", "tmp", "usr/bin", "usr/local/bin", "var/tmp"] {
             fs::create_dir_all(self.root.join(rel))?;
         }
-
         self.write_if_missing(
             "etc/os-release",
-            "PRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\n\
-             NAME=\"Debian GNU/Linux\"\n\
-             VERSION_ID=\"13\"\n\
-             VERSION=\"13 (trixie)\"\n\
-             VERSION_CODENAME=trixie\n\
-             ID=debian\n\
-             HOME_URL=\"https://www.debian.org/\"\n\
-             SUPPORT_URL=\"https://www.debian.org/support\"\n\
-             BUG_REPORT_URL=\"https://bugs.debian.org/\"\n",
+            "PRETTY_NAME=\"Alpine Linux v3.25\"\nNAME=\"Alpine Linux\"\nID=alpine\nVERSION_ID=3.25\n",
         )?;
-        self.write_if_missing("etc/debian_version", "13.0\n")?;
-        self.write_if_missing("etc/hostname", "debian-trixie\n")?;
-        self.write_if_missing(
-            "etc/hosts",
-            "127.0.0.1\tlocalhost debian-trixie\n::1\t\tlocalhost ip6-localhost ip6-loopback\n",
-        )?;
+        self.write_if_missing("etc/hostname", "alpine\n")?;
         self.write_if_missing(
             "etc/passwd",
-            "root:x:0:0:root:/root:/bin/bash\n\
-             daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n\
-             nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n",
+            "root:x:0:0:root:/root:/bin/bash\nnobody:x:65534:65534:nobody:/:/sbin/nologin\n",
         )?;
-        self.write_if_missing("etc/group", "root:x:0:\nsudo:x:27:root\nnogroup:x:65534:\n")?;
-        self.write_if_missing(
-            "etc/sudoers",
-            "Defaults\tenv_reset\n\
-             Defaults\tsecure_path=\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"\n\
-             root\tALL=(ALL:ALL) ALL\n\
-             %sudo\tALL=(ALL:ALL) NOPASSWD: ALL\n",
-        )?;
-        self.write_if_missing(
-            "etc/ssh/ssh_config",
-            "Host *\n\
-             \tSendEnv LANG LC_*\n\
-             \tServerAliveInterval 30\n\
-             \tStrictHostKeyChecking accept-new\n",
-        )?;
+        self.write_if_missing("etc/group", "root:x:0:\nnogroup:x:65534:\n")?;
+        self.write_if_missing("etc/shells", "/bin/sh\n/bin/ash\n/bin/bash\n/bin/zsh\n")?;
         self.write_if_missing("etc/resolv.conf", "nameserver 1.1.1.1\nnameserver 8.8.8.8\n")?;
-        self.write_if_missing(
-            "etc/shells",
-            "/bin/sh\n/usr/bin/sh\n/bin/dash\n/usr/bin/dash\n/bin/bash\n/usr/bin/bash\n/bin/zsh\n/usr/bin/zsh\n",
-        )?;
-        self.write_if_missing(
-            "etc/nsswitch.conf",
-            "passwd:         files\ngroup:          files\nshadow:         files\nhosts:          files dns\nnetworks:       files\nprotocols:      db files\nservices:       db files\n",
-        )?;
-        self.write_if_missing("etc/timezone", "UTC\n")?;
-        self.write_if_missing("etc/default/locale", "LANG=C.UTF-8\n")?;
-        self.write_if_missing("etc/locale.gen", "C.UTF-8 UTF-8\nen_US.UTF-8 UTF-8\n")?;
-        self.write_if_missing("etc/fstab", "/dev/rootfs / auto defaults 0 1\n")?;
-        self.write_if_missing("etc/mtab", "/dev/rootfs / ext4 rw,relatime 0 0\n")?;
-        self.write_if_missing(
-            "etc/inputrc",
-            "set input-meta on\nset output-meta on\nset completion-ignore-case on\n",
-        )?;
-        self.write_if_missing(
-            "etc/profile",
-            "export PATH=\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"\n\
-             export TERM=xterm-256color\n\
-             export COLORTERM=truecolor\n\
-             export TERMINFO=/usr/share/terminfo\n\
-             export LANG=C.UTF-8\n",
-        )?;
-        self.write_if_missing(
-            "etc/bash.bashrc",
-            "export TERM=xterm-256color\n\
-             export COLORTERM=truecolor\n\
-             export TERMINFO=/usr/share/terminfo\n\
-             export CLICOLOR=1\n",
-        )?;
-        self.write_if_missing("etc/motd", "Debian GNU/Linux 13 (trixie)\n")?;
-        self.write_if_missing(
-            "proc/version",
-            &format!(
-                "Linux version 6.12.0-trixie (debian@mobileterm) #1 SMP {}\n",
-                self.arch.debian_name()
-            ),
-        )?;
-        self.write_if_missing(
-            "proc/cpuinfo",
-            &format!(
-                "processor\t: 0\nisa\t\t: rv64imafdc\nmmu\t\t: sv39\nmodel name\t: MobileTerm {}\n",
-                self.arch.debian_name()
-            ),
-        )?;
-        self.write_if_missing(
-            "proc/meminfo",
-            "MemTotal:        8388608 kB\nMemFree:         5242880 kB\nMemAvailable:    6291456 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n",
-        )?;
-        self.write_if_missing("proc/uptime", "120.00 110.00\n")?;
-        self.write_if_missing("proc/loadavg", "0.10 0.08 0.05 1/32 1000\n")?;
-        self.write_if_missing("proc/mounts", "/dev/rootfs / ext4 rw,relatime 0 0\n")?;
-        self.ensure_trixie_repos()?;
-        self.write_if_missing(
-            "var/lib/dpkg/status",
-            &default_dpkg_status(self.arch.debian_name()),
-        )?;
-        self.write_if_missing(
-            "usr/local/bin/trixie-setup",
-            "#!/bin/sh\n\
-             set -e\n\
-             apt-get update\n\
-             DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \\\n\
-               sudo openssh-client ca-certificates curl wget nano less procps \\\n\
-               iproute2 net-tools git zsh bash-completion htop tmux\n",
-        )?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let script = self.root.join("usr/local/bin/trixie-setup");
-            if let Ok(meta) = fs::metadata(&script) {
-                let mut perms = meta.permissions();
-                perms.set_mode(0o755);
-                let _ = fs::set_permissions(&script, perms);
-            }
-        }
         self.ensure_color_rc_files()?;
         self.write_if_missing(
             "root/.profile",
@@ -285,7 +168,6 @@ impl RootfsManager {
              export LANG=C.UTF-8\n\
              export CLICOLOR=1\n\
              autoload -Uz colors && colors\n\
-             autoload -Uz compinit && compinit -u\n\
              if command -v dircolors >/dev/null 2>&1; then\n\
                  eval \"$(dircolors -b)\"\n\
                  zstyle ':completion:*' list-colors ${(s.:.)LS_COLORS}\n\
@@ -296,18 +178,9 @@ impl RootfsManager {
              alias ls='ls --color=auto'\n\
              alias ll='ls -alF --color=auto'\n\
              alias la='ls -A --color=auto'\n\
-             alias grep='grep --color=auto'\n\
-             alias diff='diff --color=auto'\n\
-             alias ip='ip -color=auto'\n",
+             alias grep='grep --color=auto'\n",
         )?;
-        self.write_bytes_if_missing("usr/share/terminfo/x/xterm-256color", TERMINFO_XTERM_256COLOR)?;
-        self.write_bytes_if_missing("usr/share/terminfo/x/xterm", TERMINFO_XTERM)?;
-        self.write_bytes_if_missing("usr/share/terminfo/s/screen-256color", TERMINFO_SCREEN_256COLOR)?;
-        self.write_bytes_if_missing("usr/share/terminfo/d/dumb", TERMINFO_DUMB)?;
-        self.write_bytes_if_missing("lib/terminfo/x/xterm-256color", TERMINFO_XTERM_256COLOR)?;
-        self.write_bytes_if_missing("lib/terminfo/x/xterm", TERMINFO_XTERM)?;
-        self.write_bytes_if_missing("lib/terminfo/s/screen-256color", TERMINFO_SCREEN_256COLOR)?;
-        self.write_bytes_if_missing("lib/terminfo/d/dumb", TERMINFO_DUMB)?;
+        fs::write(self.marker(), b"")?;
         Ok(())
     }
 
@@ -328,57 +201,28 @@ impl RootfsManager {
                           alias grep='grep --color=auto'\n\
                           alias fgrep='fgrep --color=auto'\n\
                           alias egrep='egrep --color=auto'\n\
-                          alias diff='diff --color=auto'\n\
-                          alias ip='ip -color=auto'\n";
+                          alias diff='diff --color=auto'\n";
         let bashrc = self.root.join("root/.bashrc");
-        match fs::read_to_string(&bashrc) {
-            Ok(existing) => {
+        match fs::read(&bashrc) {
+            Ok(bytes) => {
+                let existing = String::from_utf8_lossy(&bytes).into_owned();
                 let has_active_color_ps1 = existing.lines().any(|raw| {
                     let l = raw.trim();
                     !l.starts_with('#')
                         && (l.starts_with("PS1=") || l.starts_with("export PS1="))
                         && (l.contains("\\e[") || l.contains("\\033[") || l.contains('\x1b'))
                 });
-                if !has_active_color_ps1 {
-                    let mut updated = existing;
-                    updated.push_str(bash_block);
+                if !has_active_color_ps1 && !existing.contains("# MobileTerm colors") {
+                    let mut updated = bytes;
+                    updated.extend_from_slice(bash_block.as_bytes());
                     fs::write(&bashrc, updated)?;
                 }
             }
-            Err(_) => {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 fs::write(&bashrc, bash_block.trim_start())?;
             }
+            Err(e) => return Err(e.into()),
         }
-        Ok(())
-    }
-
-    fn ensure_trixie_repos(&self) -> Result<()> {
-        let deb822 = "Types: deb\n\
-                      URIs: http://deb.debian.org/debian\n\
-                      Suites: trixie trixie-updates trixie-backports\n\
-                      Components: main contrib non-free non-free-firmware\n\
-                      Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg\n\n\
-                      Types: deb\n\
-                      URIs: http://deb.debian.org/debian-security\n\
-                      Suites: trixie-security\n\
-                      Components: main contrib non-free non-free-firmware\n\
-                      Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg\n";
-        let deb822_path = self.root.join("etc/apt/sources.list.d/debian.sources");
-        let needs_upgrade = match fs::read_to_string(&deb822_path) {
-            Ok(existing) => !existing.contains("non-free-firmware") && existing.contains("deb.debian.org"),
-            Err(_) => true,
-        };
-        if needs_upgrade {
-            fs::write(&deb822_path, deb822)?;
-        }
-        self.write_if_missing(
-            "etc/apt/sources.list",
-            "# Debian 13 (Trixie) repositories\n\
-             deb http://deb.debian.org/debian trixie main contrib non-free non-free-firmware\n\
-             deb http://deb.debian.org/debian trixie-updates main contrib non-free non-free-firmware\n\
-             deb http://deb.debian.org/debian-security trixie-security main contrib non-free non-free-firmware\n\
-             deb http://deb.debian.org/debian trixie-backports main contrib non-free non-free-firmware\n",
-        )?;
         Ok(())
     }
 
@@ -390,22 +234,37 @@ impl RootfsManager {
         Ok(())
     }
 
-    fn write_bytes_if_missing(&self, rel: &str, contents: &[u8]) -> Result<()> {
-        let p = self.root.join(rel);
-        if !p.exists() {
-            if let Some(parent) = p.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            fs::write(p, contents)?;
-        }
-        Ok(())
+    /// Whether a real Alpine for this architecture is installed.
+    pub fn has_native_binaries(&self) -> bool {
+        // The ELF `e_machine` of each architecture.
+        let machine: u16 = match self.arch {
+            RootfsArch::Arm64 => 183,
+            RootfsArch::Amd64 => 62,
+            RootfsArch::Riscv64 => 243,
+        };
+        ["/bin/sh", "/sbin/apk"].iter().all(|p| {
+            let mut head = [0u8; 20];
+            let file = fs::File::open(crate::vfs::host_path(&self.root, "/", p));
+            file.and_then(|mut f| f.read_exact(&mut head)).is_ok()
+                && head.starts_with(b"\x7fELF")
+                && u16::from_le_bytes([head[18], head[19]]) == machine
+        })
     }
 
-    pub fn has_native_binaries(&self) -> bool {
-        self.root.join("bin/bash").exists()
-            || self.root.join("usr/bin/bash").exists()
-            || self.root.join("bin/sh").exists()
-            || self.root.join("usr/bin/dash").exists()
+    /// The login shell to run in the emulator, if the rootfs has a RISC-V one.
+    pub fn guest_shell(&self) -> Option<String> {
+        let runs = |p: &str| {
+            let mut head = [0u8; 64];
+            let file = fs::File::open(crate::vfs::host_path(&self.root, "/", p));
+            file.and_then(|mut f| f.read_exact(&mut head)).is_ok() && crate::linux::elf::is_rv64_elf(&head)
+        };
+        let chosen = self.default_shell();
+        let found = [chosen.as_str(), "/bin/bash", "/bin/sh"].into_iter().find(|p| runs(p)).map(str::to_string);
+        found
+    }
+
+    pub fn has_guest_shell(&self) -> bool {
+        self.guest_shell().is_some()
     }
 
     /// Return the default login shell for `root` from `/etc/passwd` (defaults to `/bin/bash`).
@@ -479,10 +338,13 @@ impl RootfsManager {
             }
         };
 
-        // Always offer the built-in supported shells first
-        push_unique("/bin/bash");
-        push_unique("/usr/bin/zsh");
-        push_unique("/bin/sh");
+        // The built-in shell imitates these until Alpine is installed.
+        let installed = self.has_guest_shell();
+        for shell in ["/bin/bash", "/bin/zsh", "/bin/sh"] {
+            if !installed || crate::vfs::host_path(&self.root, "/", shell).is_file() {
+                push_unique(shell);
+            }
+        }
 
         // Also include any additional shells installed into the rootfs (e.g. fish, dash, ash, ksh)
         for candidate in [
@@ -515,23 +377,25 @@ impl RootfsManager {
 
     pub fn status(&self) -> RootfsStatus {
         let os_release = fs::read_to_string(self.root.join("etc/os-release"))
-            .unwrap_or_else(|_| "Debian GNU/Linux 13 (trixie) [not initialized]".into());
+            .unwrap_or_else(|_| "Alpine Linux [not initialized]".into());
         let pretty = os_release
             .lines()
             .find_map(|l| l.strip_prefix("PRETTY_NAME="))
             .map(|v| v.trim_matches('"').to_string())
-            .unwrap_or_else(|| "Debian GNU/Linux 13 (trixie)".into());
+            .unwrap_or_else(|| "Alpine Linux".into());
         RootfsStatus {
             installed: self.root.join("etc/os-release").exists(),
             has_native_binaries: self.has_native_binaries(),
-            arch: self.arch.debian_name().to_string(),
+            arch: self.arch.machine().to_string(),
             path: self.root.clone(),
             os_release: pretty,
             disk_bytes: dir_size(&self.root),
         }
     }
 
-    /// Download and extract a Debian Trixie slim `.tar.xz` or `.tar.gz` rootfs tarball.
+    /// Download and install an Alpine rootfs: by default the official
+    /// `alpine` image, verified against its SHA-256 digest, or a
+    /// `.tar.xz`/`.tar.gz` from `custom_url`. `/root` and `/home` are kept.
     pub async fn download_and_install<F>(
         &self,
         custom_url: Option<&str>,
@@ -541,53 +405,187 @@ impl RootfsManager {
         F: FnMut(u64, u64, &str) + Send,
     {
         self.ensure_skeleton()?;
-        let url = custom_url
-            .filter(|u| !u.trim().is_empty())
-            .unwrap_or_else(|| self.arch.default_tarball_url());
-
-        on_progress(0, 0, "Connecting to Debian Trixie mirror…");
+        let custom = custom_url.map(str::trim).filter(|u| !u.is_empty());
+        if custom.is_some_and(|u| !u.starts_with("https://")) {
+            bail!("the rootfs URL must use https://");
+        }
+        on_progress(0, 0, "Connecting…");
         let client = reqwest::Client::builder()
-            .user_agent("MobileTerm/0.1 (Debian Trixie slim)")
+            .user_agent("MobileTerm")
+            .https_only(true)
             .build()?;
-        let mut response = client
-            .get(url)
+        let (url, token, digest) = match custom {
+            Some(u) => (u.to_string(), None, None),
+            None => {
+                let (url, token, digest) = docker_layer(&client, self.arch.oci_name()).await?;
+                (url, Some(token), Some(digest))
+            }
+        };
+        let mut request = client.get(&url);
+        if let Some(t) = &token {
+            request = request.bearer_auth(t);
+        }
+        let mut response = request
             .send()
             .await
             .with_context(|| format!("failed to fetch {url}"))?
-            .error_for_status()
-            .with_context(|| format!("HTTP error fetching {url}"))?;
+            .error_for_status()?;
 
         let total = response.content_length().unwrap_or(0);
         let archive_path = self.root.with_extension("tar.download");
         let mut file = fs::File::create(&archive_path)?;
         let mut downloaded = 0u64;
+        let mut hash = Sha256::new();
         while let Some(chunk) = response.chunk().await? {
-            use std::io::Write;
             file.write_all(&chunk)?;
+            hash.update(&chunk);
             downloaded += chunk.len() as u64;
-            on_progress(downloaded, total, "Downloading Debian Trixie slim…");
+            on_progress(downloaded, total, "Downloading Alpine…");
         }
         drop(file);
+        if let Some(digest) = digest {
+            if format!("sha256:{:x}", hash.finalize()) != digest {
+                let _ = fs::remove_file(&archive_path);
+                bail!("downloaded rootfs does not match its SHA-256 digest");
+            }
+        }
 
-        on_progress(downloaded, total, "Extracting Debian Trixie slim rootfs…");
+        on_progress(downloaded, total, "Extracting Alpine…");
+        let manager = self.clone();
         let is_xz = url.ends_with(".xz") || url.ends_with(".txz");
-        let root = self.root.clone();
-        let archive_clone = archive_path.clone();
-        tokio::task::spawn_blocking(move || extract_tarball(&archive_clone, &root, is_xz))
-            .await??;
+        let archive = archive_path.clone();
+        let result = tokio::task::spawn_blocking(move || manager.install_tarball(&archive, is_xz)).await?;
         let _ = fs::remove_file(&archive_path);
-        self.ensure_skeleton()?;
+        result?;
         on_progress(total.max(downloaded), total.max(downloaded), "Ready");
         Ok(())
     }
 
-    /// Delete and recreate the rootfs skeleton.
+    /// Install the image that shipped with the app, unless a rootfs with
+    /// programs is already there. Safe to call from several sessions at once.
+    pub fn install_bundled(&self, image: &Path) -> Result<()> {
+        static INSTALLING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = INSTALLING.lock().unwrap_or_else(|e| e.into_inner());
+        if self.has_native_binaries() {
+            return Ok(());
+        }
+        self.ensure_skeleton()?;
+        self.install_tarball(image, true)
+    }
+
+    /// Unpack next to the current rootfs and swap it in only when complete.
+    fn install_tarball(&self, archive: &Path, is_xz: bool) -> Result<()> {
+        let staging = self.root.with_extension("new");
+        if staging.exists() {
+            fs::remove_dir_all(&staging)?;
+        }
+        fs::create_dir_all(&staging)?;
+        extract_tarball(archive, &staging, is_xz)?;
+        let installed = RootfsManager { root: staging.clone(), arch: self.arch };
+        installed.configure_installed()?;
+        // The user's own files win over the image's defaults.
+        for dir in ["root", "home"] {
+            merge_tree(&self.root.join(dir), &staging.join(dir))?;
+        }
+        if self.root.exists() {
+            fs::remove_dir_all(&self.root)?;
+        }
+        fs::rename(&staging, &self.root)?;
+        fs::write(self.marker(), b"")?;
+        Ok(())
+    }
+
+    /// Settings a freshly unpacked image needs inside the emulator.
+    fn configure_installed(&self) -> Result<()> {
+        let write = |rel: &str, text: &str| -> Result<()> {
+            let path = crate::vfs::host_path(&self.root, "/", rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            Ok(fs::write(path, text)?)
+        };
+        write("/etc/resolv.conf", "nameserver 1.1.1.1\nnameserver 8.8.8.8\n")?;
+        write("/etc/hostname", "alpine\n")?;
+        write("/etc/hosts", "127.0.0.1\tlocalhost alpine\n::1\t\tlocalhost ip6-localhost\n")?;
+        self.ensure_color_rc_files()
+    }
+
+    /// Delete and recreate the starter rootfs.
     pub fn reset(&self) -> Result<()> {
         if self.root.exists() {
             fs::remove_dir_all(&self.root)?;
         }
+        let _ = fs::remove_file(self.marker());
         self.ensure_skeleton()
     }
+}
+
+/// Resolve `debian:trixie-slim` for `arch` to its single layer:
+/// `(blob URL, pull token, digest)`.
+async fn docker_layer(client: &reqwest::Client, arch: &str) -> Result<(String, String, String)> {
+    const REPO: &str = "https://registry-1.docker.io/v2/library/alpine";
+    let token: serde_json::Value = client
+        .get("https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/alpine:pull")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let token = token["token"].as_str().context("registry returned no token")?.to_string();
+    let get = |reference: String| {
+        client
+            .get(format!("{REPO}/manifests/{reference}"))
+            .bearer_auth(&token)
+            .header(
+                "Accept",
+                "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, \
+                 application/vnd.docker.distribution.manifest.list.v2+json, \
+                 application/vnd.docker.distribution.manifest.v2+json",
+            )
+            .send()
+    };
+    let index: serde_json::Value = get(IMAGE_TAG.into()).await?.error_for_status()?.json().await?;
+    let wanted = index["manifests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|m| m["platform"]["architecture"] == arch)
+        .and_then(|m| m["digest"].as_str())
+        .with_context(|| format!("no {arch} image for this Alpine image"))?
+        .to_string();
+    let body = get(wanted.clone()).await?.error_for_status()?.bytes().await?;
+    if format!("sha256:{:x}", Sha256::digest(&body)) != wanted {
+        bail!("image manifest does not match its digest");
+    }
+    let manifest: serde_json::Value = serde_json::from_slice(&body)?;
+    let layers = manifest["layers"].as_array().context("image has no layers")?;
+    if layers.len() != 1 {
+        bail!("expected a single-layer image");
+    }
+    let digest = layers[0]["digest"].as_str().context("layer has no digest")?.to_string();
+    Ok((format!("{REPO}/blobs/{digest}"), token, digest))
+}
+
+/// Copy `from` over `to`, keeping symlinks as symlinks.
+fn merge_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    let Ok(entries) = fs::read_dir(from) else { return Ok(()) };
+    fs::create_dir_all(to)?;
+    for entry in entries {
+        let entry = entry?;
+        let (source, target) = (entry.path(), to.join(entry.file_name()));
+        let kind = entry.file_type()?;
+        if fs::symlink_metadata(&target).is_ok_and(|m| !m.is_dir()) {
+            fs::remove_file(&target)?;
+        }
+        if kind.is_dir() {
+            merge_tree(&source, &target)?;
+        } else if kind.is_symlink() {
+            std::os::unix::fs::symlink(fs::read_link(&source)?, &target)?;
+        } else {
+            fs::copy(&source, &target)?;
+        }
+    }
+    Ok(())
 }
 
 fn extract_tarball(archive_path: &Path, dest: &Path, is_xz: bool) -> Result<()> {
@@ -600,34 +598,11 @@ fn extract_tarball(archive_path: &Path, dest: &Path, is_xz: bool) -> Result<()> 
     let mut archive = Archive::new(reader);
     for entry in archive.entries()? {
         let mut entry = entry?;
-        let raw_path = entry.path()?.into_owned();
-        // Strip leading single top-level directory if present (e.g. `debian-trixie-aarch64/`).
-        let stripped = strip_top_dir(&raw_path);
-        if stripped.as_os_str().is_empty() {
-            continue;
-        }
-        // Reject path traversal outside rootfs.
-        if stripped.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
-            bail!("archive entry escapes rootfs: {}", stripped.display());
-        }
-        let target = dest.join(&stripped);
-        let entry_type = entry.header().entry_type();
-        if entry_type.is_dir() {
-            let _ = fs::create_dir_all(&target);
-        } else if entry_type.is_file() {
-            if let Some(parent) = target.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let _ = entry.unpack(&target);
-        } else if entry_type.is_symlink() {
-            #[cfg(unix)]
-            if let Ok(Some(link_target)) = entry.link_name() {
-                if let Some(parent) = target.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                let _ = fs::remove_file(&target);
-                let _ = std::os::unix::fs::symlink(link_target, &target);
-            }
+        let stripped = strip_top_dir(&entry.path()?);
+        let rel = stripped.to_string_lossy().into_owned();
+        if !rel.is_empty() {
+            crate::archive::extract_entry(&mut entry, dest, &rel)
+                .with_context(|| format!("failed to extract {rel}"))?;
         }
     }
     Ok(())
@@ -639,7 +614,8 @@ fn strip_top_dir(path: &Path) -> PathBuf {
         return PathBuf::new();
     };
     let name = first.as_os_str().to_string_lossy();
-    if name.starts_with("debian") || name == "." {
+    // e.g. `alpine-aarch64/`, but not a real directory of the image.
+    if name.starts_with("alpine-") || name == "." {
         comps.as_path().to_path_buf()
     } else {
         path.to_path_buf()
@@ -660,37 +636,4 @@ fn dir_size(path: &Path) -> u64 {
         }
     }
     total
-}
-
-fn default_dpkg_status(arch: &str) -> String {
-    let base: &[(&str, &str, &str)] = &[
-        ("apt", "2.9.30", "commandline package manager"),
-        ("base-files", "13.6", "Debian base system miscellaneous files"),
-        ("bash", "5.2.37-1", "GNU Bourne Again SHell"),
-        ("coreutils", "9.5-1", "GNU core utilities (ls, df, du, cp, mv, rm, head, tail, wc, sort, uniq, tr, cut, tee, stat, sha256sum, base64, date)"),
-        ("curl", "8.12.1-2", "command line tool for transferring data with URL syntax"),
-        ("dpkg", "1.22.15", "Debian package management system"),
-        ("findutils", "4.10.0-3", "utilities for finding files--find, xargs"),
-        ("grep", "3.11-4", "GNU grep, egrep and fgrep"),
-        ("gzip", "1.13-1", "GNU compression utilities"),
-        ("openssh-client", "1:9.9p2-1", "secure shell (SSH) client, for secure access to remote machines"),
-        ("procps", "2:4.0.4-7", "utilities for /proc filesystem (ps, free, uptime)"),
-        ("sed", "4.9-2", "GNU stream editor for filtering/transforming text"),
-        ("sudo", "1.9.16p2-1", "Provide limited super user privileges to specific users"),
-        ("tar", "1.35+dfsg-3.1", "GNU version of the tar archiving utility"),
-        ("wget", "1.25.0-2", "retrieves files from the web"),
-        ("zsh", "5.9-8", "shell with lots of features"),
-    ];
-    let mut out = String::new();
-    for (pkg, ver, desc) in base {
-        out.push_str(&format!(
-            "Package: {pkg}\n\
-             Status: install ok installed\n\
-             Priority: standard\n\
-             Architecture: {arch}\n\
-             Version: {ver}\n\
-             Description: {desc}\n\n"
-        ));
-    }
-    out
 }

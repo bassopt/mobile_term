@@ -1,10 +1,11 @@
-//! Interactive in-process Debian 13 (Trixie) POSIX shell with line editing, history,
+//! Interactive in-process POSIX shell with line editing, history,
 //! Tab completion, pipes (`|`), redirection (`>`, `>>`), chaining (`;`, `&&`, `||`),
-//! `sudo`, `df`, `apt`/`dpkg`, `ssh`/`ssh-keygen`, GNU coreutils, and RV64 ELF execution.
+//! `sudo`, `df`, `ssh`/`ssh-keygen`, GNU coreutils, and RV64 ELF execution.
 
-use crate::apt::{human_bytes, run_dpkg};
 use crate::rootfs::RootfsManager;
-use crate::rv64::{run_rv64_file, Rv64Machine};
+use crate::vfs;
+use crate::words::{self, Redirect, Token};
+use crate::linux::{self, elf::is_rv64_elf};
 use crate::ssh::{parse_ssh_args, run_ssh_keygen, SshSpec, OPENSSH_VERSION};
 use base64::Engine as _;
 use chrono::Local;
@@ -15,6 +16,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 use tar::Archive;
@@ -27,11 +29,11 @@ pub struct ShellStep {
 
 /// Long-running or interactive command executed asynchronously by the session loop.
 pub enum AsyncJob {
-    Apt { cmd: String, args: Vec<String> },
     Curl { args: Vec<String>, cwd: PathBuf },
     Wget { args: Vec<String>, cwd: PathBuf },
     Ssh { spec: SshSpec },
-    Rv64 { binary: PathBuf, argv: Vec<String>, cwd: PathBuf, env: Vec<String> },
+    /// A guest program; `program` is its guest path.
+    Guest { program: String, argv: Vec<String>, cwd: PathBuf, env: Vec<String> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +55,10 @@ pub struct BuiltinShell {
     history: Vec<String>,
     history_idx: Option<usize>,
     esc_buf: Vec<u8>,
+    /// Bytes of a UTF-8 character still being received.
+    utf8_buf: Vec<u8>,
+    /// What is left of a command chain after an asynchronous job.
+    pending: Vec<(ChainOp, String)>,
     pub exited: bool,
 }
 
@@ -96,6 +102,8 @@ impl BuiltinShell {
             history: Vec::new(),
             history_idx: None,
             esc_buf: Vec::new(),
+            utf8_buf: Vec::new(),
+            pending: Vec::new(),
             exited: false,
         };
         shell.source_rc_file("/etc/profile");
@@ -121,11 +129,39 @@ impl BuiltinShell {
             return false;
         }
         let host = self.guest_to_host(&self.resolve_guest(guest_path));
-        let Ok(content) = fs::read_to_string(&host) else {
+        let Ok(bytes) = fs::read(&host) else {
             return false;
         };
-        for raw_line in content.lines() {
+        // One entry per open `if`: true once its first branch has ended.
+        let mut ifs: Vec<bool> = Vec::new();
+        let mut in_function = false;
+        for raw_line in String::from_utf8_lossy(&bytes).lines() {
             let line = raw_line.trim();
+            if in_function {
+                in_function = raw_line != "}";
+                continue;
+            }
+            if line.ends_with('{') && line.contains("()") {
+                in_function = true;
+                continue;
+            }
+            if line.starts_with("if ") {
+                ifs.push(false);
+                continue;
+            }
+            if line == "else" || line.starts_with("elif ") {
+                if let Some(done) = ifs.last_mut() {
+                    *done = true;
+                }
+                continue;
+            }
+            if line == "fi" || line.starts_with("fi ") || line.starts_with("fi;") {
+                ifs.pop();
+                continue;
+            }
+            if ifs.iter().any(|&done| done) {
+                continue;
+            }
             if line.is_empty()
                 || line.starts_with('#')
                 || line.starts_with("if ")
@@ -225,18 +261,12 @@ impl BuiltinShell {
 
     pub fn banner(&self) -> Vec<u8> {
         let status = self.rootfs.status();
-        let mode = if status.has_native_binaries {
-            format!("{} ({}) — full rootfs installed", status.os_release, status.arch)
-        } else {
-            format!(
-                "{} ({}) — apt, ssh, sudo, df & coreutils ready",
-                status.os_release, status.arch
-            )
-        };
         let mut out = format!(
-            "\x1b[1;32mDebian GNU/Linux 13 (trixie)\x1b[0m\r\n\
-             \x1b[90m{mode}\x1b[0m\r\n\
-             Type \x1b[36mhelp\x1b[0m for commands, or \x1b[36mapt update && apt search <pkg>\x1b[0m.\r\n\r\n"
+            "\x1b[1;32m{}\x1b[0m\r\n\
+             Built-in shell. Type \x1b[36mhelp\x1b[0m.\r\n\
+             For real bash and apk, get\r\n\
+             Alpine in Settings.\r\n\r\n",
+            status.os_release
         );
         out.push_str(&self.prompt());
         out.into_bytes()
@@ -246,7 +276,7 @@ impl BuiltinShell {
         let home = self.env.get("HOME").map(String::as_str).unwrap_or("/root");
         let user = self.env.get("USER").map(String::as_str).unwrap_or("root");
         let host = fs::read_to_string(self.rootfs.root().join("etc/hostname"))
-            .unwrap_or_else(|_| "debian-trixie".into());
+            .unwrap_or_else(|_| "alpine".into());
         let host = host.trim();
         let display = if self.cwd == Path::new(home) {
             "~".to_string()
@@ -269,7 +299,7 @@ impl BuiltinShell {
                 format!("\x1b[1;32m{user}@{host}\x1b[0m:\x1b[1;34m{display}\x1b[0m# ")
             }
             ShellFlavor::Zsh => {
-                if let Some(prompt) = self.env.get("PROMPT").filter(|s| !s.is_empty()) {
+                if let Some(prompt) = self.env.get("PROMPT").or_else(|| self.env.get("PS1")).filter(|s| !s.is_empty()) {
                     return render_zsh_prompt(prompt, user, host, &display, &self.cwd.display().to_string());
                 }
                 format!("\x1b[1;32m{user}@{host}\x1b[0m \x1b[1;36m{display}\x1b[0m \x1b[1;35m%\x1b[0m ")
@@ -361,10 +391,22 @@ impl BuiltinShell {
                 b'\t' => {
                     self.complete(&mut out);
                 }
-                0x20..=0x7e => {
-                    self.line.insert(self.cursor, b as char);
-                    self.cursor += 1;
-                    self.redraw_line(&mut out);
+                0x20..=0x7e => self.insert(b as char, &mut out),
+                0x80..=0xff => {
+                    self.utf8_buf.push(b);
+                    match std::str::from_utf8(&self.utf8_buf) {
+                        Ok(s) => {
+                            let c = s.chars().next();
+                            self.utf8_buf.clear();
+                            if let Some(c) = c {
+                                self.insert(c, &mut out);
+                            }
+                        }
+                        Err(e) if e.error_len().is_some() || self.utf8_buf.len() >= 4 => {
+                            self.utf8_buf.clear();
+                        }
+                        Err(_) => {}
+                    }
                 }
                 _ => {}
             }
@@ -432,12 +474,24 @@ impl BuiltinShell {
     }
 
     fn redraw_line(&self, out: &mut Vec<u8>) {
+        let prompt = self.prompt();
+        let last = prompt.rsplit('\n').next().unwrap_or(&prompt);
         out.extend_from_slice(b"\r\x1b[2K");
-        out.extend_from_slice(self.prompt().as_bytes());
+        out.extend_from_slice(last.as_bytes());
         out.extend_from_slice(self.line.as_bytes());
         let tail_chars = self.line[self.cursor..].chars().count();
         if tail_chars > 0 {
             out.extend_from_slice(format!("\x1b[{tail_chars}D").as_bytes());
+        }
+    }
+
+    fn insert(&mut self, c: char, out: &mut Vec<u8>) {
+        self.line.insert(self.cursor, c);
+        self.cursor += c.len_utf8();
+        if self.cursor == self.line.len() {
+            out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+        } else {
+            self.redraw_line(out);
         }
     }
 
@@ -473,117 +527,180 @@ impl BuiltinShell {
         }
     }
 
-    /// Execute a full command line with `;`, `&&`, `||` chaining, pipes `|`, and `>` / `>>`.
+    /// Execute a full command line with `;`, `&&`, `||` chaining, pipes and redirects.
     fn execute_command_line(&mut self, line: &str) -> (Vec<u8>, Option<AsyncJob>) {
-        let mut combined = Vec::new();
-        let segments = split_chain(line);
-        let mut prev_ok = true;
+        self.pending = split_chain(line);
+        self.run_pending()
+    }
 
-        for (op, seg) in segments {
-            let seg = seg.trim();
-            if seg.is_empty() {
+    fn run_pending(&mut self) -> (Vec<u8>, Option<AsyncJob>) {
+        let mut combined = Vec::new();
+        while !self.pending.is_empty() && !self.exited {
+            let (op, seg) = self.pending.remove(0);
+            let ok = self.last_status == 0;
+            if seg.trim().is_empty() || matches!(op, ChainOp::And) && !ok || matches!(op, ChainOp::Or) && ok {
                 continue;
             }
-            match op {
-                ChainOp::And if !prev_ok => continue,
-                ChainOp::Or if prev_ok => continue,
-                _ => {}
-            }
-            let (out, status, job) = self.execute_pipeline(seg);
+            let (out, status, job) = self.execute_pipeline(seg.trim());
             combined.extend_from_slice(&out);
             self.last_status = status;
-            prev_ok = status == 0;
             if job.is_some() {
                 return (combined, job);
-            }
-            if self.exited {
-                break;
             }
         }
         (combined, None)
     }
 
+    /// Continue after an asynchronous job finished with `status`.
+    pub fn resume(&mut self, status: i32) -> ShellStep {
+        self.last_status = status;
+        // Ctrl+C abandons the rest of the line.
+        if status == 130 {
+            self.pending.clear();
+        }
+        let (mut output, async_job) = self.run_pending();
+        if async_job.is_none() && !self.exited {
+            output.extend_from_slice(self.prompt().as_bytes());
+        }
+        ShellStep { output, async_job }
+    }
+
+    fn glob(&self, pattern: &str) -> Vec<String> {
+        let (dir, name) = match pattern.rfind('/') {
+            Some(i) => (&pattern[..=i], &pattern[i + 1..]),
+            None => ("", pattern),
+        };
+        let dir: String = dir.replace('\\', "");
+        let base = if dir.is_empty() { self.cwd.clone() } else { self.resolve_guest(&dir) };
+        let mut found: Vec<String> = fs::read_dir(self.guest_to_host(&base))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| words::matches(name, n))
+            .map(|n| format!("{dir}{n}"))
+            .collect();
+        found.sort();
+        found
+    }
+
     fn execute_pipeline(&mut self, segment: &str) -> (Vec<u8>, i32, Option<AsyncJob>) {
         let stages = split_pipes(segment);
         let mut stdin_buf: Option<String> = None;
+        let mut shown = String::new();
         let mut last_status = 0;
 
         for (idx, stage) in stages.iter().enumerate() {
             let is_last = idx + 1 == stages.len();
-            let (cmd_part, redirect) = parse_redirect(stage);
-            let words = self.expand_words(&split_words(cmd_part));
-            let Some((raw_cmd, raw_args)) = words.split_first() else {
+            let home = self.env.get("HOME").cloned().unwrap_or_else(|| "/root".into());
+            let tokens = words::tokenize(stage, &home, &|name| {
+                if name == "?" {
+                    Some(self.last_status.to_string())
+                } else {
+                    self.env.get(name).cloned()
+                }
+            });
+            let mut argv = Vec::new();
+            let mut redirects = Vec::new();
+            let mut tokens = tokens.into_iter();
+            while let Some(token) = tokens.next() {
+                match token {
+                    Token::Word(word, pattern) => match pattern.map(|p| self.glob(&p)) {
+                        Some(found) if !found.is_empty() => argv.extend(found),
+                        _ => argv.push(word),
+                    },
+                    Token::Redirect(r @ (Redirect::ErrToOut | Redirect::OutToErr)) => {
+                        redirects.push((r, String::new()));
+                    }
+                    Token::Redirect(r) => match tokens.next() {
+                        Some(Token::Word(target, _)) => redirects.push((r, target)),
+                        _ => return (b"bash: syntax error near redirection\r\n".to_vec(), 2, None),
+                    },
+                }
+            }
+            let Some((raw_cmd, raw_args)) = argv.split_first() else {
                 continue;
             };
 
             // Expand simple aliases
-            let (cmd, args): (String, Vec<String>) = if let Some(alias_val) = self.aliases.get(raw_cmd) {
-                let mut expanded = split_words(alias_val);
-                let first = expanded.remove(0);
-                expanded.extend(raw_args.iter().cloned());
-                (first, expanded)
-            } else {
-                (raw_cmd.clone(), raw_args.to_vec())
-            };
+            let mut expanded = self.aliases.get(raw_cmd).map(|a| split_words(a)).unwrap_or_default();
+            if expanded.is_empty() {
+                expanded.push(raw_cmd.clone());
+            }
+            expanded.extend(raw_args.iter().cloned());
+            let cmd = expanded.remove(0);
+            let args = expanded;
+
+            for (redirect, target) in &redirects {
+                if *redirect == Redirect::In {
+                    let host = self.guest_to_host(&self.resolve_guest(target));
+                    match fs::read(&host) {
+                        Ok(b) => stdin_buf = Some(String::from_utf8_lossy(&b).into_owned()),
+                        Err(e) => return (format!("bash: {target}: {e}\r\n").into_bytes(), 1, None),
+                    }
+                }
+            }
 
             // Dispatch single command (may return an AsyncJob)
-            let (out_text, status, job) =
-                self.dispatch_command(&cmd, &args, stdin_buf.as_deref());
+            let (out_text, status, job) = self.dispatch_command(&cmd, &args, stdin_buf.as_deref());
             last_status = status;
 
             if job.is_some() {
-                return (to_crlf(&out_text).into_bytes(), status, job);
+                if !is_last || redirects.iter().any(|r| r.0 != Redirect::ErrToOut) {
+                    let msg = format!("bash: piping or redirecting `{cmd}` needs the full Debian install (Settings)\r\n");
+                    return (msg.into_bytes(), 1, None);
+                }
+                shown.push_str(&out_text);
+                return (to_crlf(&shown).into_bytes(), status, job);
             }
 
-            if let Some((redir_path, append)) = redirect {
-                if redir_path != "/dev/null" {
-                    let host = self.guest_to_host(&self.resolve_guest(&redir_path));
-                    if let Some(p) = host.parent() {
-                        let _ = fs::create_dir_all(p);
+            // Failed builtins report on the same string, so treat that as stderr.
+            let failed = status != 0 && !matches!(cmd.as_str(), "grep" | "egrep" | "fgrep");
+            let (mut stdout, mut stderr) =
+                if failed { (String::new(), out_text) } else { (out_text, String::new()) };
+            let mut stdout_to: Option<(PathBuf, bool)> = None;
+            let mut stderr_to: Option<(PathBuf, bool)> = None;
+            for (redirect, target) in &redirects {
+                let path = || Some(self.resolve_guest(target));
+                match *redirect {
+                    Redirect::Out { append } => stdout_to = path().map(|p| (p, append)),
+                    Redirect::Err { append } => stderr_to = path().map(|p| (p, append)),
+                    Redirect::Both => {
+                        stdout.push_str(&std::mem::take(&mut stderr));
+                        stdout_to = path().map(|p| (p, false));
                     }
-                    let res = if append {
-                        OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(&host)
-                            .and_then(|mut f| f.write_all(out_text.as_bytes()))
-                    } else {
-                        fs::write(&host, out_text.as_bytes())
-                    };
+                    Redirect::ErrToOut => match &stdout_to {
+                        Some(to) => stderr_to = Some((to.0.clone(), true)),
+                        None => stdout.push_str(&std::mem::take(&mut stderr)),
+                    },
+                    Redirect::OutToErr => stderr.push_str(&std::mem::take(&mut stdout)),
+                    Redirect::In => {}
+                }
+            }
+            for (text, to) in [(&mut stdout, &stdout_to), (&mut stderr, &stderr_to)] {
+                let Some((guest, append)) = to else { continue };
+                if guest != Path::new("/dev/null") {
+                    let res = OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .append(*append)
+                        .truncate(!*append)
+                        .open(self.guest_to_host(guest))
+                        .and_then(|mut f| f.write_all(text.as_bytes()));
                     if let Err(e) = res {
-                        return (
-                            format!("bash: {redir_path}: {e}\r\n").into_bytes(),
-                            1,
-                            None,
-                        );
+                        return (format!("bash: {}: {e}\r\n", guest.display()).into_bytes(), 1, None);
                     }
                 }
-                stdin_buf = Some(String::new());
-            } else if is_last {
-                return (to_crlf(&out_text).into_bytes(), last_status, None);
+                text.clear();
+            }
+            shown.push_str(&stderr);
+            if is_last {
+                shown.push_str(&stdout);
             } else {
-                stdin_buf = Some(out_text);
+                stdin_buf = Some(stdout);
             }
         }
-        (Vec::new(), last_status, None)
-    }
-
-    fn expand_words(&self, words: &[String]) -> Vec<String> {
-        words
-            .iter()
-            .map(|w| {
-                if let Some(rest) = w.strip_prefix('$') {
-                    if rest == "?" {
-                        return self.last_status.to_string();
-                    }
-                    let var = rest.trim_start_matches('{').trim_end_matches('}');
-                    if !var.is_empty() && var.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                        return self.env.get(var).cloned().unwrap_or_default();
-                    }
-                }
-                w.clone()
-            })
-            .collect()
+        (to_crlf(&shown).into_bytes(), last_status, None)
     }
 
     fn dispatch_command(
@@ -594,22 +711,11 @@ impl BuiltinShell {
     ) -> (String, i32, Option<AsyncJob>) {
         match cmd {
             "sudo" => self.cmd_sudo(args, stdin),
-            "apt" | "apt-get" | "apt-cache" => (
-                String::new(),
-                0,
-                Some(AsyncJob::Apt {
-                    cmd: cmd.to_string(),
-                    args: args.to_vec(),
-                }),
+            "apk" | "apt" | "apt-get" => (
+                format!("{cmd}: install Alpine in Settings to get the `apk` package manager\n"),
+                127,
+                None,
             ),
-            "dpkg" => {
-                let mut buf = String::new();
-                let res = run_dpkg(&self.rootfs, &self.cwd, args, |s| buf.push_str(s));
-                match res {
-                    Ok(()) => (buf, 0, None),
-                    Err(e) => (format!("{buf}dpkg: error: {e}\n"), 1, None),
-                }
-            }
             "ssh" => {
                 let default_user = self.env.get("USER").map(String::as_str).unwrap_or("root");
                 match parse_ssh_args(args, default_user) {
@@ -668,17 +774,17 @@ impl BuiltinShell {
             "id" => ("uid=0(root) gid=0(root) groups=0(root),27(sudo)\n".into(), 0, None),
             "hostname" => {
                 let h = fs::read_to_string(self.rootfs.root().join("etc/hostname"))
-                    .unwrap_or_else(|_| "debian-trixie\n".into());
+                    .unwrap_or_else(|_| "alpine\n".into());
                 (h, 0, None)
             }
             "uname" => {
-                let arch = self.rootfs.arch().debian_name();
+                let arch = self.rootfs.arch().machine();
                 if args.iter().any(|a| a == "-a") {
-                    (format!("Linux debian-trixie 6.12.0-trixie #1 SMP {arch} GNU/Linux\n"), 0, None)
+                    (format!("Linux alpine 6.12.0 #1 SMP {arch} Linux\n"), 0, None)
                 } else if args.iter().any(|a| a == "-m") {
                     (format!("{arch}\n"), 0, None)
                 } else if args.iter().any(|a| a == "-r") {
-                    ("6.12.0-trixie\n".into(), 0, None)
+                    ("6.12.0\n".into(), 0, None)
                 } else {
                     ("Linux\n".into(), 0, None)
                 }
@@ -694,7 +800,7 @@ impl BuiltinShell {
                 0,
                 None,
             ),
-            "trixie-status" => {
+            "rootfs-status" => {
                 let s = self.rootfs.status();
                 (
                     format!(
@@ -829,7 +935,7 @@ impl BuiltinShell {
                 let mut err = String::new();
                 let mut code = 0;
                 for arg in args.iter().filter(|a| !a.starts_with('-')) {
-                    let host = self.guest_to_host(&self.resolve_guest(arg));
+                    let host = self.link_host(arg);
                     if let Err(e) = fs::remove_dir(&host) {
                         err.push_str(&format!("rmdir: failed to remove '{arg}': {e}\n"));
                         code = 1;
@@ -838,66 +944,12 @@ impl BuiltinShell {
                 (err, code, None)
             }
             "rm" => {
-                let recursive = args
-                    .iter()
-                    .any(|a| a.starts_with('-') && (a.contains('r') || a.contains('R')));
-                let empty_dir = args.iter().any(|a| a.starts_with('-') && a.contains('d'));
-                let force = args.iter().any(|a| a.starts_with('-') && a.contains('f'));
-                let mut err = String::new();
-                let mut code = 0;
-                for arg in args.iter().filter(|a| !a.starts_with('-')) {
-                    let host = self.guest_to_host(&self.resolve_guest(arg));
-                    let res = if recursive && host.is_dir() {
-                        fs::remove_dir_all(&host)
-                    } else if empty_dir && host.is_dir() {
-                        fs::remove_dir(&host)
-                    } else {
-                        fs::remove_file(&host)
-                    };
-                    if let Err(e) = res {
-                        if !force {
-                            err.push_str(&format!("rm: {arg}: {e}\n"));
-                            code = 1;
-                        }
-                    }
-                }
-                (err, code, None)
+                let (out, code) = self.cmd_rm(args);
+                (out, code, None)
             }
-            "cp" => {
-                let paths: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
-                if paths.len() < 2 {
-                    ("cp: missing file operand\n".into(), 1, None)
-                } else {
-                    let src = self.guest_to_host(&self.resolve_guest(paths[0]));
-                    let mut dst = self.guest_to_host(&self.resolve_guest(paths[1]));
-                    if dst.is_dir() {
-                        if let Some(name) = src.file_name() {
-                            dst = dst.join(name);
-                        }
-                    }
-                    match fs::copy(&src, &dst) {
-                        Ok(_) => (String::new(), 0, None),
-                        Err(e) => (format!("cp: {e}\n"), 1, None),
-                    }
-                }
-            }
-            "mv" => {
-                let paths: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
-                if paths.len() < 2 {
-                    ("mv: missing file operand\n".into(), 1, None)
-                } else {
-                    let src = self.guest_to_host(&self.resolve_guest(paths[0]));
-                    let mut dst = self.guest_to_host(&self.resolve_guest(paths[1]));
-                    if dst.is_dir() {
-                        if let Some(name) = src.file_name() {
-                            dst = dst.join(name);
-                        }
-                    }
-                    match fs::rename(&src, &dst) {
-                        Ok(()) => (String::new(), 0, None),
-                        Err(e) => (format!("mv: {e}\n"), 1, None),
-                    }
-                }
+            "cp" | "mv" => {
+                let (out, code) = self.cmd_transfer(cmd, args);
+                (out, code, None)
             }
             "ln" => {
                 let symbolic = args.iter().any(|a| a.starts_with('-') && a.contains('s'));
@@ -905,7 +957,7 @@ impl BuiltinShell {
                 if paths.len() < 2 {
                     ("ln: missing file operand\n".into(), 1, None)
                 } else {
-                    let dst = self.guest_to_host(&self.resolve_guest(paths[1]));
+                    let dst = self.link_host(paths[1]);
                     #[cfg(unix)]
                     let res = if symbolic {
                         let _ = fs::remove_file(&dst);
@@ -945,57 +997,40 @@ impl BuiltinShell {
                 (String::new(), 0, None)
             }
             "sleep" => {
-                if let Some(secs) = args.first().and_then(|s| s.parse::<f64>().ok()) {
+                if let Some(secs) = args.first().and_then(|s| s.parse::<f64>().ok()).filter(|s| s.is_finite()) {
                     std::thread::sleep(std::time::Duration::from_secs_f64(secs.clamp(0.0, 30.0)));
                 }
                 (String::new(), 0, None)
             }
             other => {
-                // Check if this is an ELF64 RISC-V executable inside the Debian Trixie rootfs.
+                // RISC-V programs and scripts run in the Linux emulator.
                 if let Some(bin_host) = self.find_in_path(other) {
-                    if let Ok(bytes) = fs::read(&bin_host) {
-                        if Rv64Machine::is_rv64_elf(&bytes) {
-                            let mut argv_owned = vec![other.to_string()];
-                            argv_owned.extend(args.iter().cloned());
-                            let env_owned: Vec<String> =
-                                self.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
-                            if stdin.is_none() {
-                                return (
-                                    String::new(),
-                                    0,
-                                    Some(AsyncJob::Rv64 {
-                                        binary: bin_host,
-                                        argv: argv_owned,
-                                        cwd: self.cwd.clone(),
-                                        env: env_owned,
-                                    }),
-                                );
+                    let mut head = [0u8; 64];
+                    let n = fs::File::open(&bin_host).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
+                    if is_rv64_elf(&head[..n]) || head[..n].starts_with(b"#!") {
+                        let rel = bin_host.strip_prefix(self.rootfs.root()).unwrap_or(&bin_host);
+                        let program = format!("/{}", rel.display());
+                        let mut argv = vec![other.to_string()];
+                        argv.extend(args.iter().cloned());
+                        let env: Vec<String> = self.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                        let cwd = self.cwd.clone();
+                        let Some(input) = stdin else {
+                            return (String::new(), 0, Some(AsyncJob::Guest { program, argv, cwd, env }));
+                        };
+                        let config = linux::Config {
+                            rootfs: self.rootfs.root().to_path_buf(),
+                            cwd: cwd.display().to_string(),
+                            program,
+                            argv,
+                            env,
+                        };
+                        let limit = std::time::Duration::from_secs(60);
+                        return match linux::run_captured(config, input.as_bytes().to_vec(), limit) {
+                            Ok((res, out)) => {
+                                (String::from_utf8_lossy(&out).into_owned(), res.exit_code, None)
                             }
-                            let argv_refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
-                            let env_refs: Vec<&str> = env_owned.iter().map(String::as_str).collect();
-                            match run_rv64_file(
-                                self.rootfs.root(),
-                                &self.cwd,
-                                &bin_host,
-                                &argv_refs,
-                                &env_refs,
-                            ) {
-                                Ok((res, out)) => {
-                                    return (
-                                        String::from_utf8_lossy(&out).into_owned(),
-                                        res.exit_code,
-                                        None,
-                                    );
-                                }
-                                Err(e) => {
-                                    return (
-                                        format!("{other}: RV64 execution error: {e}\n"),
-                                        126,
-                                        None,
-                                    );
-                                }
-                            }
-                        }
+                            Err(e) => (format!("{other}: {e:#}\n"), 126, None),
+                        };
                     }
                 }
                 (format!("bash: {other}: command not found\n"), 127, None)
@@ -1003,11 +1038,98 @@ impl BuiltinShell {
         }
     }
 
+    /// Remove `path`, never following a symlink in the last position.
+    fn link_host(&self, arg: &str) -> PathBuf {
+        let cwd = self.cwd.display().to_string();
+        let arg = self.expand_home(arg);
+        vfs::link_path(self.rootfs.root(), &cwd, &arg)
+    }
+
+    fn expand_home(&self, input: &str) -> String {
+        let home = self.env.get("HOME").map(String::as_str).unwrap_or("/root");
+        match input.strip_prefix('~') {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{home}{rest}"),
+            _ => input.to_string(),
+        }
+    }
+
+    fn cmd_rm(&self, args: &[String]) -> (String, i32) {
+        let recursive = flag(args, "rR", "--recursive");
+        let empty_dir = flag(args, "d", "--dir");
+        let force = flag(args, "f", "--force");
+        let mut err = String::new();
+        for arg in operands(args) {
+            let host = self.link_host(arg);
+            let is_dir = fs::symlink_metadata(&host).is_ok_and(|m| m.is_dir());
+            let res = if host == self.rootfs.root() || arg.ends_with("/.") || arg.ends_with("/..") || arg == "." || arg == ".." {
+                Err(std::io::Error::other("refusing to remove this directory"))
+            } else if is_dir && recursive {
+                fs::remove_dir_all(&host)
+            } else if is_dir && empty_dir {
+                fs::remove_dir(&host)
+            } else if is_dir {
+                Err(std::io::Error::other("Is a directory"))
+            } else {
+                fs::remove_file(&host)
+            };
+            if let Err(e) = res {
+                if !(force && e.kind() == std::io::ErrorKind::NotFound) {
+                    err.push_str(&format!("rm: cannot remove '{arg}': {e}\n"));
+                }
+            }
+        }
+        let code = i32::from(!err.is_empty());
+        (err, code)
+    }
+
+    /// `cp` and `mv`: several sources need a directory as the last operand.
+    fn cmd_transfer(&self, cmd: &str, args: &[String]) -> (String, i32) {
+        let paths: Vec<&String> = operands(args).collect();
+        let Some((last, sources)) = paths.split_last().filter(|(_, s)| !s.is_empty()) else {
+            return (format!("{cmd}: missing file operand\n"), 1);
+        };
+        let dir = self.guest_to_host(&self.resolve_guest(last));
+        if sources.len() > 1 && !dir.is_dir() {
+            return (format!("{cmd}: target '{last}' is not a directory\n"), 1);
+        }
+        let recursive = flag(args, "rRa", "--recursive");
+        let no_clobber = flag(args, "n", "--no-clobber");
+        let mut err = String::new();
+        for source in sources {
+            let src = self.link_host(source);
+            let target = match src.file_name() {
+                Some(name) if dir.is_dir() => dir.join(name),
+                _ => dir.clone(),
+            };
+            let res = if no_clobber && fs::symlink_metadata(&target).is_ok() {
+                Ok(())
+            } else if src == target {
+                Err(std::io::Error::other("source and destination are the same file"))
+            } else if cmd == "mv" {
+                fs::rename(&src, &target)
+            } else if fs::symlink_metadata(&src).is_ok_and(|m| m.is_dir()) {
+                if !recursive {
+                    Err(std::io::Error::other("is a directory (use -r)"))
+                } else if target.starts_with(&src) {
+                    Err(std::io::Error::other("cannot copy a directory into itself"))
+                } else {
+                    copy_tree(&src, &target)
+                }
+            } else {
+                copy_file(&self.guest_to_host(&self.resolve_guest(source)), &target)
+            };
+            if let Err(e) = res {
+                err.push_str(&format!("{cmd}: {source}: {e}\n"));
+            }
+        }
+        let code = i32::from(!err.is_empty());
+        (err, code)
+    }
+
     fn cmd_help(&self) -> String {
-        "Debian GNU/Linux 13 (trixie) — MobileTerm shell\n\
-         \x1b[1;33mPackages & Repos:\x1b[0m  \x1b[36mapt, apt-get, apt-cache, dpkg\x1b[0m  (deb.debian.org trixie + updates + security)\n\
+        "MobileTerm built-in shell. Install Alpine in Settings for apk.\n\
          \x1b[1;33mRemote & Net:\x1b[0m      \x1b[36mssh, ssh-keygen, curl, wget\x1b[0m\n\
-         \x1b[1;33mSystem & Admin:\x1b[0m    \x1b[36msudo, df, du, free, uptime, ps, date, uname, id, whoami, hostname, trixie-status\x1b[0m\n\
+         \x1b[1;33mSystem & Admin:\x1b[0m    \x1b[36msudo, df, du, free, uptime, ps, date, uname, id, whoami, hostname, rootfs-status\x1b[0m\n\
          \x1b[1;33mFiles & Text:\x1b[0m      \x1b[36mls, cd, pwd, cat, head, tail, wc, grep, find, stat, mkdir, touch, rm, cp, mv, ln, chmod\x1b[0m\n\
          \x1b[1;33mPipes & Archives:\x1b[0m  \x1b[36msort, uniq, tr, cut, tee, sha256sum, base64, tar, gzip, gunzip\x1b[0m\n\
          \x1b[1;33mShell:\x1b[0m             \x1b[36mbash, zsh, env, export, alias, history, which, clear, exit\x1b[0m  (supports |, >, >>, &&, ||, ;)\n"
@@ -1027,7 +1149,7 @@ impl BuiltinShell {
             match args[i].as_str() {
                 "-l" => {
                     return (
-                        "Matching Defaults entries for root on debian-trixie:\n    env_reset, secure_path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n\nUser root may run the following commands on debian-trixie:\n    (ALL : ALL) NOPASSWD: ALL\n"
+                        "Matching Defaults entries for root on alpine:\n    env_reset, secure_path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n\nUser root may run the following commands on debian-trixie:\n    (ALL : ALL) NOPASSWD: ALL\n"
                             .into(),
                         0,
                         None,
@@ -1044,7 +1166,7 @@ impl BuiltinShell {
                 _ => break,
             }
         }
-        let rest = &args[i..];
+        let rest = &args[i.min(args.len())..];
         let Some((sub, sub_args)) = rest.split_first() else {
             return (String::new(), 0, None);
         };
@@ -1109,7 +1231,7 @@ impl BuiltinShell {
     }
 
     fn cmd_df(&self, args: &[String]) -> String {
-        let human = args.iter().any(|a| a.starts_with('-') && a.contains('h'));
+        let human = flag(args, "h", "--human-readable");
         let show_type = args.iter().any(|a| a.starts_with('-') && a.contains('T'));
         let target = args
             .iter()
@@ -1234,7 +1356,7 @@ impl BuiltinShell {
 
     fn cmd_which(&self, args: &[String]) -> String {
         const BUILTINS: &[&str] = &[
-            "apt", "apt-get", "apt-cache", "dpkg", "sudo", "ssh", "ssh-keygen", "df", "du",
+            "sudo", "ssh", "ssh-keygen", "df", "du",
             "free", "uptime", "date", "ps", "uname", "id", "whoami", "hostname", "ls", "cd",
             "pwd", "cat", "head", "tail", "wc", "grep", "find", "stat", "mkdir", "touch", "rm",
             "cp", "mv", "ln", "chmod", "sort", "uniq", "tr", "cut", "tee", "sha256sum", "base64",
@@ -1253,9 +1375,9 @@ impl BuiltinShell {
     }
 
     fn cmd_ls(&self, args: &[String]) -> (String, i32, Option<AsyncJob>) {
-        let show_all = args.iter().any(|a| a.starts_with('-') && a.contains('a'));
-        let long = args.iter().any(|a| a.starts_with('-') && a.contains('l'));
-        let human = args.iter().any(|a| a.starts_with('-') && a.contains('h'));
+        let show_all = flag(args, "aA", "--all");
+        let long = flag(args, "l", "--format=long");
+        let human = flag(args, "h", "--human-readable");
         let target = args.iter().find(|a| !a.starts_with('-')).map(String::as_str);
         let guest = target
             .map(|t| self.resolve_guest(t))
@@ -1276,47 +1398,48 @@ impl BuiltinShell {
 
         match fs::read_dir(&host) {
             Ok(entries) => {
-                let mut items: Vec<(String, bool, u64)> = entries
+                let mut items: Vec<(String, fs::Metadata)> = entries
                     .flatten()
                     .filter_map(|e| {
                         let name = e.file_name().into_string().ok()?;
                         if !show_all && name.starts_with('.') {
                             return None;
                         }
-                        let meta = fs::symlink_metadata(e.path()).ok();
-                        let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
-                        let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-                        Some((name, is_dir, len))
+                        let meta = fs::symlink_metadata(e.path()).ok()?;
+                        Some((name, meta))
                     })
                     .collect();
                 items.sort_by(|a, b| a.0.cmp(&b.0));
 
                 let mut text = String::new();
-                if long {
-                    for (name, is_dir, len) in items {
-                        let mode = if is_dir { "drwxr-xr-x" } else { "-rw-r--r--" };
-                        let sz = if human {
-                            format!("{:>8}", human_bytes(len))
-                        } else {
-                            format!("{:>8}", len)
-                        };
-                        if is_dir {
-                            text.push_str(&format!("{mode} 1 root root {sz} \x1b[1;34m{name}/\x1b[0m\n"));
-                        } else {
-                            text.push_str(&format!("{mode} 1 root root {sz} {name}\n"));
-                        }
+                for (name, meta) in items {
+                    let mode = meta.permissions().mode();
+                    let (kind, color, suffix) = if meta.is_dir() {
+                        ('d', "01;34", "/")
+                    } else if meta.is_symlink() {
+                        ('l', "01;36", "")
+                    } else if mode & 0o111 != 0 {
+                        ('-', "01;32", "*")
+                    } else {
+                        ('-', "", "")
+                    };
+                    let shown = if color.is_empty() {
+                        name
+                    } else {
+                        format!("\x1b[{color}m{name}\x1b[0m{suffix}")
+                    };
+                    if long {
+                        let bits: String = (0..9)
+                            .map(|i| if mode & (0o400 >> i) != 0 { b"rwxrwxrwx"[i] as char } else { '-' })
+                            .collect();
+                        let size = if human { human_bytes(meta.len()) } else { meta.len().to_string() };
+                        text.push_str(&format!("{kind}{bits} 1 root root {size:>8} {shown}\n"));
+                    } else {
+                        text.push_str(&format!("{shown}  "));
                     }
-                } else {
-                    for (name, is_dir, _) in items {
-                        if is_dir {
-                            text.push_str(&format!("\x1b[1;34m{name}/\x1b[0m  "));
-                        } else {
-                            text.push_str(&format!("{name}  "));
-                        }
-                    }
-                    if !text.is_empty() {
-                        text.push('\n');
-                    }
+                }
+                if !long && !text.is_empty() {
+                    text.push('\n');
                 }
                 (text, 0, None)
             }
@@ -1418,9 +1541,10 @@ impl BuiltinShell {
     }
 
     fn cmd_grep(&self, args: &[String], stdin: Option<&str>) -> (String, i32, Option<AsyncJob>) {
-        let ignore_case = args.iter().any(|a| a.starts_with('-') && a.contains('i'));
-        let invert = args.iter().any(|a| a.starts_with('-') && a.contains('v'));
-        let line_num = args.iter().any(|a| a.starts_with('-') && a.contains('n'));
+        let ignore_case = flag(args, "i", "--ignore-case");
+        let invert = flag(args, "v", "--invert-match");
+        let line_num = flag(args, "n", "--line-number");
+        let color = args.iter().any(|a| a == "--color" || a == "--color=auto" || a == "--color=always");
         let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
         let Some((pat, files)) = pos.split_first() else {
             return ("usage: grep [-inv] PATTERN [FILE...]\n".into(), 2, None);
@@ -1448,7 +1572,17 @@ impl BuiltinShell {
                     if line_num {
                         out.push_str(&format!("\x1b[32m{}\x1b[0m:", i + 1));
                     }
-                    out.push_str(line);
+                    // Byte offsets match between `line` and its ASCII-lowercased copy.
+                    let mut shown = 0;
+                    if color && !invert && !needle.is_empty() {
+                        for (at, found) in hay.match_indices(&needle) {
+                            let end = at + found.len();
+                            out.push_str(&line[shown..at]);
+                            out.push_str(&format!("\x1b[01;31m{}\x1b[0m", &line[at..end]));
+                            shown = end;
+                        }
+                    }
+                    out.push_str(&line[shown..]);
                     out.push('\n');
                 }
             }
@@ -1671,7 +1805,7 @@ impl BuiltinShell {
             Box::new(file)
         };
         let mut archive = Archive::new(reader);
-        let dest = self.guest_to_host(&self.cwd);
+        let dest = self.cwd.display().to_string();
         let mut out = String::new();
         let Ok(entries) = archive.entries() else {
             return ("tar: invalid archive\n".into(), 2, None);
@@ -1683,8 +1817,9 @@ impl BuiltinShell {
             if list {
                 out.push_str(&format!("{}\n", rel.display()));
             } else if extract {
-                if !rel.components().any(|c| matches!(c, Component::ParentDir)) {
-                    let _ = entry.unpack(dest.join(&rel));
+                let name = rel.to_string_lossy();
+                if let Err(e) = crate::archive::extract_entry(&mut entry, self.rootfs.root(), &format!("{dest}/{name}")) {
+                    out.push_str(&format!("tar: {name}: {e}\n"));
                 }
             }
         }
@@ -1696,31 +1831,37 @@ impl BuiltinShell {
             return ("usage: gzip/gunzip <file>\n".into(), 1, None);
         };
         let host = self.guest_to_host(&self.resolve_guest(f));
-        if decompress {
-            let Ok(data) = fs::read(&host) else {
-                return (format!("gunzip: {f}: No such file\n"), 1, None);
-            };
-            let mut dec = GzDecoder::new(&data[..]);
-            let mut plain = Vec::new();
-            if let Err(e) = dec.read_to_end(&mut plain) {
-                return (format!("gunzip: {e}\n"), 1, None);
+        let name = if decompress { "gunzip" } else { "gzip" };
+        let fail = |e: String| (format!("{name}: {f}: {e}\n"), 1, None);
+        let data = match fs::read(&host) {
+            Ok(d) => d,
+            Err(e) => return fail(e.to_string()),
+        };
+        let out_path = if decompress {
+            match host.to_string_lossy().strip_suffix(".gz") {
+                Some(base) => PathBuf::from(base),
+                None => return fail("unknown suffix".into()),
             }
-            let out_path = PathBuf::from(host.to_string_lossy().trim_end_matches(".gz"));
-            let _ = fs::write(&out_path, plain);
-            let _ = fs::remove_file(&host);
         } else {
-            let Ok(data) = fs::read(&host) else {
-                return (format!("gzip: {f}: No such file\n"), 1, None);
-            };
+            PathBuf::from(format!("{}.gz", host.display()))
+        };
+        let result = if decompress {
+            let mut plain = Vec::new();
+            GzDecoder::new(&data[..]).read_to_end(&mut plain).map(|_| plain)
+        } else {
             let mut enc = GzEncoder::new(Vec::new(), Compression::default());
-            let _ = enc.write_all(&data);
-            if let Ok(gz) = enc.finish() {
-                let out_path = PathBuf::from(format!("{}.gz", host.display()));
-                let _ = fs::write(&out_path, gz);
-                let _ = fs::remove_file(&host);
-            }
+            enc.write_all(&data).and_then(|()| enc.finish())
+        };
+        let written = result.and_then(|bytes| {
+            let mut out = OpenOptions::new().write(true).create_new(true).open(&out_path)?;
+            out.write_all(&bytes).and_then(|()| out.sync_all()).inspect_err(|_| {
+                let _ = fs::remove_file(&out_path);
+            })
+        });
+        match written.and_then(|()| fs::remove_file(&host)) {
+            Ok(()) => (String::new(), 0, None),
+            Err(e) => fail(e.to_string()),
         }
-        (String::new(), 0, None)
     }
 
     fn read_file_or_stdin(&self, args: &[String], stdin: Option<&str>) -> String {
@@ -1772,13 +1913,12 @@ impl BuiltinShell {
     }
 
     pub fn guest_to_host(&self, guest: &Path) -> PathBuf {
-        let rel = guest.strip_prefix("/").unwrap_or(guest);
-        self.rootfs.root().join(rel)
+        vfs::host_path(self.rootfs.root(), "/", &guest.to_string_lossy())
     }
 }
 
 /// Async `curl` implementation for downloading URLs to stdout or `-o <file>`.
-pub async fn run_curl<F>(rootfs: &RootfsManager, cwd: &Path, args: &[String], mut emit: F)
+pub async fn run_curl<F>(rootfs: &RootfsManager, cwd: &Path, args: &[String], mut emit: F) -> i32
 where
     F: FnMut(&str) + Send,
 {
@@ -1801,7 +1941,7 @@ where
     }
     let Some(url) = url else {
         emit("usage: curl [-I] [-L] [-o file] <url>\r\n");
-        return;
+        return 2;
     };
     let client = match reqwest::Client::builder()
         .user_agent("curl/8.12.1 MobileTerm")
@@ -1811,7 +1951,7 @@ where
         Ok(c) => c,
         Err(e) => {
             emit(&format!("curl: {e}\r\n"));
-            return;
+            return 1;
         }
     };
     let req = if head_only { client.head(&url) } else { client.get(&url) };
@@ -1822,16 +1962,19 @@ where
                 for (k, v) in resp.headers() {
                     emit(&format!("{k}: {}\r\n", v.to_str().unwrap_or("")));
                 }
-                return;
+                return 0;
             }
             match resp.bytes().await {
                 Ok(bytes) => {
                     if let Some(f) = out_file {
                         let guest = if f.starts_with('/') { PathBuf::from(&f) } else { cwd.join(&f) };
-                        let host = rootfs.root().join(guest.strip_prefix("/").unwrap_or(&guest));
+                        let host = vfs::host_path(rootfs.root(), "/", &guest.to_string_lossy());
                         match fs::write(&host, &bytes) {
                             Ok(()) => emit(&format!("Saved {} to {f}\r\n", human_bytes(bytes.len() as u64))),
-                            Err(e) => emit(&format!("curl: {f}: {e}\r\n")),
+                            Err(e) => {
+                                emit(&format!("curl: {f}: {e}\r\n"));
+                                return 23;
+                            }
                         }
                     } else {
                         emit(&to_crlf(&String::from_utf8_lossy(&bytes)));
@@ -1840,15 +1983,22 @@ where
                         }
                     }
                 }
-                Err(e) => emit(&format!("curl: {e}\r\n")),
+                Err(e) => {
+                    emit(&format!("curl: {e}\r\n"));
+                    return 56;
+                }
             }
         }
-        Err(e) => emit(&format!("curl: {e}\r\n")),
+        Err(e) => {
+            emit(&format!("curl: {e}\r\n"));
+            return 7;
+        }
     }
+    0
 }
 
 /// Async `wget` implementation for downloading files into the current directory or `-O <file>`.
-pub async fn run_wget<F>(rootfs: &RootfsManager, cwd: &Path, args: &[String], mut emit: F)
+pub async fn run_wget<F>(rootfs: &RootfsManager, cwd: &Path, args: &[String], mut emit: F) -> i32
 where
     F: FnMut(&str) + Send,
 {
@@ -1868,7 +2018,7 @@ where
     }
     let Some(url) = url else {
         emit("usage: wget [-O file] <url>\r\n");
-        return;
+        return 2;
     };
     let default_name = url
         .rsplit('/')
@@ -1882,7 +2032,52 @@ where
     if curl_args[1] == "-" {
         curl_args.drain(0..2);
     }
-    run_curl(rootfs, cwd, &curl_args, emit).await;
+    run_curl(rootfs, cwd, &curl_args, emit).await
+}
+
+/// Is one of the `short` letters set in a `-abc` cluster, or `long` given?
+fn flag(args: &[String], short: &str, long: &str) -> bool {
+    args.iter().take_while(|a| *a != "--").any(|a| {
+        a == long
+            || a.strip_prefix('-')
+                .is_some_and(|f| !f.starts_with('-') && f.chars().any(|c| short.contains(c)))
+    })
+}
+
+/// Arguments that are not options; everything after `--` counts.
+fn operands(args: &[String]) -> impl Iterator<Item = &String> {
+    let mut all = false;
+    args.iter().filter(move |a| {
+        if !all && *a == "--" {
+            all = true;
+            return false;
+        }
+        all || !a.starts_with('-') || *a == "-"
+    })
+}
+
+fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    if fs::symlink_metadata(to).is_ok_and(|m| m.is_symlink()) {
+        return Err(std::io::Error::other("destination is a symlink"));
+    }
+    fs::copy(from, to).map(drop)
+}
+
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let (source, target) = (entry.path(), to.join(entry.file_name()));
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            copy_tree(&source, &target)?;
+        } else if kind.is_symlink() {
+            std::os::unix::fs::symlink(fs::read_link(&source)?, &target)?;
+        } else {
+            copy_file(&source, &target)?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -1892,42 +2087,42 @@ enum ChainOp {
     Or,
 }
 
+/// Split on the given unquoted, unescaped operators.
 fn split_chain(line: &str) -> Vec<(ChainOp, String)> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut op = ChainOp::Seq;
     let mut quote: Option<char> = None;
-    let chars: Vec<char> = line.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let ch = chars[i];
-        match quote {
-            Some(q) if ch == q => {
-                quote = None;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let next = match (quote, ch) {
+            (_, '\\') if quote != Some('\'') => {
                 cur.push(ch);
+                cur.extend(chars.next());
+                continue;
             }
-            Some(_) => cur.push(ch),
-            None if ch == '\'' || ch == '"' => {
+            (Some(q), _) => {
+                if ch == q {
+                    quote = None;
+                }
+                None
+            }
+            (None, '\'' | '"') => {
                 quote = Some(ch);
-                cur.push(ch);
+                None
             }
-            None if ch == ';' => {
+            (None, ';') => Some(ChainOp::Seq),
+            (None, '&') if chars.next_if_eq(&'&').is_some() => Some(ChainOp::And),
+            (None, '|') if chars.next_if_eq(&'|').is_some() => Some(ChainOp::Or),
+            _ => None,
+        };
+        match next {
+            Some(next) => {
                 out.push((op, std::mem::take(&mut cur)));
-                op = ChainOp::Seq;
-            }
-            None if ch == '&' && chars.get(i + 1) == Some(&'&') => {
-                out.push((op, std::mem::take(&mut cur)));
-                op = ChainOp::And;
-                i += 1;
-            }
-            None if ch == '|' && chars.get(i + 1) == Some(&'|') => {
-                out.push((op, std::mem::take(&mut cur)));
-                op = ChainOp::Or;
-                i += 1;
+                op = next;
             }
             None => cur.push(ch),
         }
-        i += 1;
     }
     if !cur.trim().is_empty() {
         out.push((op, cur));
@@ -1939,48 +2134,26 @@ fn split_pipes(seg: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
-    for ch in seg.chars() {
+    let mut chars = seg.chars();
+    while let Some(ch) = chars.next() {
         match quote {
-            Some(q) if ch == q => {
-                quote = None;
+            _ if ch == '\\' && quote != Some('\'') => {
                 cur.push(ch);
+                cur.extend(chars.next());
+                continue;
             }
-            Some(_) => cur.push(ch),
-            None if ch == '\'' || ch == '"' => {
-                quote = Some(ch);
-                cur.push(ch);
-            }
+            Some(q) if ch == q => quote = None,
+            None if ch == '\'' || ch == '"' => quote = Some(ch),
             None if ch == '|' => {
                 out.push(std::mem::take(&mut cur));
+                continue;
             }
-            None => cur.push(ch),
+            _ => {}
         }
+        cur.push(ch);
     }
     out.push(cur);
     out
-}
-
-fn parse_redirect(stage: &str) -> (&str, Option<(String, bool)>) {
-    let mut quote: Option<char> = None;
-    let bytes = stage.as_bytes();
-    for i in 0..bytes.len() {
-        let ch = bytes[i] as char;
-        match quote {
-            Some(q) if ch == q => quote = None,
-            Some(_) => {}
-            None if ch == '\'' || ch == '"' => quote = Some(ch),
-            None if ch == '>' => {
-                let append = bytes.get(i + 1) == Some(&b'>');
-                let target_start = if append { i + 2 } else { i + 1 };
-                let target = stage[target_start..].trim().trim_matches('"').trim_matches('\'');
-                if !target.is_empty() {
-                    return (&stage[..i], Some((target.to_string(), append)));
-                }
-            }
-            None => {}
-        }
-    }
-    (stage, None)
 }
 
 fn walk_find(host: &Path, guest: &Path, name_pat: Option<&str>, out: &mut String, depth: usize) {
@@ -2199,43 +2372,96 @@ fn render_bash_ps1(ps1: &str, user: &str, host: &str, cwd_tilde: &str, basename:
     out
 }
 
+/// `%`-escapes of a zsh prompt. Anything the starter shell cannot evaluate is
+/// left out rather than printed literally.
 fn render_zsh_prompt(prompt: &str, user: &str, host: &str, cwd_tilde: &str, cwd_full: &str) -> String {
-    let mut out = String::with_capacity(prompt.len() + 16);
     let chars: Vec<char> = prompt.chars().collect();
+    let mut out = String::with_capacity(prompt.len() + 16);
     let mut i = 0;
+    // Index just past the `close` that balances an `open` already consumed.
+    let matching = |from: usize, open: char, close: char| {
+        let mut depth = 1;
+        for (j, &c) in chars.iter().enumerate().skip(from) {
+            depth += i32::from(c == open) - i32::from(c == close);
+            if depth == 0 {
+                return j + 1;
+            }
+        }
+        chars.len()
+    };
     while i < chars.len() {
-        if chars[i] == '%' && i + 1 < chars.len() {
-            match chars[i + 1] {
-                'n' => out.push_str(user),
-                'm' => out.push_str(host.split('.').next().unwrap_or(host)),
-                'M' => out.push_str(host),
-                '~' => out.push_str(cwd_tilde),
-                '/' | 'd' => out.push_str(cwd_full),
-                '#' => out.push(if user == "root" { '#' } else { '%' }),
-                'B' => out.push_str("\x1b[1m"),
-                'b' => out.push_str("\x1b[22m"),
-                'f' => out.push_str("\x1b[39m"),
-                'k' => out.push_str("\x1b[49m"),
-                '*' => out.push_str(&Local::now().format("%H:%M:%S").to_string()),
-                'F' if i + 2 < chars.len() && chars[i + 2] == '{' => {
-                    if let Some(end) = chars[i + 3..].iter().position(|&c| c == '}') {
-                        let color: String = chars[i + 3..i + 3 + end].iter().collect();
-                        out.push_str(&zsh_color_code(&color));
-                        i += 4 + end;
-                        continue;
+        let c = chars[i];
+        if c == '$' {
+            match chars.get(i + 1) {
+                Some('(') => i = matching(i + 2, '(', ')'),
+                Some('{') => i = matching(i + 2, '{', '}'),
+                Some('\'') => i += 2,
+                Some(n) if n.is_ascii_alphabetic() || *n == '_' => {
+                    i += 1;
+                    while chars.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '[' || *c == ']') {
+                        i += 1;
                     }
                 }
-                '%' => out.push('%'),
-                other => {
-                    out.push('%');
-                    out.push(other);
+                _ => {
+                    out.push('$');
+                    i += 1;
                 }
             }
-            i += 2;
             continue;
         }
-        out.push(chars[i]);
+        if c != '%' || i + 1 >= chars.len() {
+            out.push(c);
+            i += 1;
+            continue;
+        }
         i += 1;
+        let digits = chars[i..].iter().take_while(|c| c.is_ascii_digit()).count();
+        let count: usize = chars[i..i + digits].iter().collect::<String>().parse().unwrap_or(0);
+        i += digits;
+        let Some(&code) = chars.get(i) else { break };
+        i += 1;
+        let tail = |path: &str, n: usize| {
+            let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+            if n == 0 || parts.len() <= n { path.to_string() } else { parts[parts.len() - n..].join("/") }
+        };
+        match code {
+            'n' => out.push_str(user),
+            'm' => out.push_str(host.split('.').next().unwrap_or(host)),
+            'M' => out.push_str(host),
+            '~' => out.push_str(&tail(cwd_tilde, count)),
+            '/' | 'd' => out.push_str(&tail(cwd_full, count)),
+            'c' | '.' => out.push_str(&tail(cwd_tilde, count.max(1))),
+            'C' => out.push_str(&tail(cwd_full, count.max(1))),
+            '#' => out.push(if user == "root" { '#' } else { '%' }),
+            '%' => out.push('%'),
+            'B' => out.push_str("\x1b[1m"),
+            'b' => out.push_str("\x1b[22m"),
+            'f' => out.push_str("\x1b[39m"),
+            'k' => out.push_str("\x1b[49m"),
+            '*' | 'T' => out.push_str(&Local::now().format("%H:%M:%S").to_string()),
+            'D' if chars.get(i) == Some(&'{') => i = matching(i + 1, '{', '}'),
+            'F' | 'K' if chars.get(i) == Some(&'{') => {
+                let end = matching(i + 1, '{', '}');
+                let name: String = chars[i + 1..end.saturating_sub(1).max(i + 1)].iter().collect();
+                let color = zsh_color_code(&name);
+                out.push_str(&if code == 'K' { color.replacen("[3", "[4", 1) } else { color });
+                i = end;
+            }
+            // `%(x.yes.no)`: show the "yes" branch.
+            '(' => {
+                let end = matching(i, '(', ')');
+                let body: String = chars[i..end.saturating_sub(1).max(i)].iter().collect();
+                let body = body.trim_start_matches(|c: char| c.is_ascii_digit() || c == '-');
+                let mut rest = body.chars();
+                rest.next();
+                if let Some(sep) = rest.next() {
+                    let yes = rest.as_str().split(sep).next().unwrap_or("");
+                    out.push_str(&render_zsh_prompt(yes, user, host, cwd_tilde, cwd_full));
+                }
+                i = end;
+            }
+            _ => {} // `%{`, `%}` and other markers print nothing
+        }
     }
     out
 }
@@ -2260,6 +2486,20 @@ fn zsh_color_code(color: &str) -> String {
     }
 }
 
+fn human_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    let b = bytes as f64;
+    if b >= KB * KB * KB {
+        format!("{:.1} GB", b / (KB * KB * KB))
+    } else if b >= KB * KB {
+        format!("{:.1} MB", b / (KB * KB))
+    } else if b >= KB {
+        format!("{:.1} kB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2267,8 +2507,8 @@ mod tests {
     #[test]
     fn renders_debian_osc_title_ps1_with_bel() {
         let ps1 = r"\[\e]0;${debian_chroot:+($debian_chroot)}\u@\h: \w\a\]\[\033[01;32m\]\u@\h\[\033[00m\]:\[\033[01;34m\]\w\[\033[00m\]\$ ";
-        let rendered = render_bash_ps1(ps1, "root", "debian-trixie", "~", "root");
+        let rendered = render_bash_ps1(ps1, "root", "alpine", "~", "root");
         assert!(rendered.contains('\x07'), "BEL terminator missing");
-        assert!(rendered.ends_with("root@debian-trixie\x1b[00m:\x1b[01;34m~\x1b[00m# "));
+        assert!(rendered.ends_with("root@alpine\x1b[00m:\x1b[01;34m~\x1b[00m# "));
     }
 }

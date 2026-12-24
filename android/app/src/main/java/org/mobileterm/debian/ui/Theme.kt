@@ -5,7 +5,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 
-/** Pure OLED black palette matching GuacaRust with emerald accent for Debian Trixie status. */
+/** Pure OLED black palette matching GuacaRust with emerald accent for Alpine status. */
 private val Colors = darkColorScheme(
     primary = Color(0xFF60A5FA),
     onPrimary = Color(0xFF0A1A3A),

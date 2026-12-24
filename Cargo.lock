@@ -1576,7 +1576,7 @@ dependencies = [
 
 [[package]]
 name = "mterm-ffi"
-version = "0.2.9"
+version = "0.3.0"
 dependencies = [
  "mterm-runtime",
  "mterm-terminal",
@@ -1587,7 +1587,7 @@ dependencies = [
 
 [[package]]
 name = "mterm-runtime"
-version = "0.2.9"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1600,6 +1600,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "socket2",
  "tar",
  "tokio",
  "tracing",
@@ -1608,7 +1609,7 @@ dependencies = [
 
 [[package]]
 name = "mterm-terminal"
-version = "0.2.9"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "fontdue",

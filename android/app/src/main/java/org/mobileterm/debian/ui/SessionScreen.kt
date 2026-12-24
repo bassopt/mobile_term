@@ -134,7 +134,7 @@ fun SessionScreen(
             }
             when (val current = state) {
                 is ShellState.Running -> {}
-                ShellState.Starting -> Text("Starting Debian Trixie…")
+                ShellState.Starting -> Text("Starting Alpine…")
                 is ShellState.Closed -> Card(Modifier.padding(16.dp)) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text("The shell has exited", style = MaterialTheme.typography.titleLarge)
@@ -338,14 +338,6 @@ private fun Controls(
         BarKey("☰", onClick = onSidebar)
         if (backend != null) Text(backend, color = MaterialTheme.colorScheme.secondary, fontSize = 12.sp)
         BarKey("Keyboard", strong = true, onClick = toggleKeyboard)
-        remoteText?.let { text ->
-            BarKey("Copy", strong = true, onClick = {
-                copySensitive(clipboard, text)
-                controller.clipboardTaken()
-            })
-            Text(preview(text), style = MaterialTheme.typography.bodySmall, maxLines = 1)
-        }
-        BarKey("Paste", onClick = { paste(context, clipboard, controller) })
         BarKey(if (control) "Ctrl ✓" else "Ctrl", onClick = { control = !control })
         BarKey(if (alt) "Alt ✓" else "Alt", onClick = { alt = !alt })
         BarKey("Esc", onClick = { press(ESCAPE) })
@@ -371,6 +363,14 @@ private fun Controls(
         for ((label, command) in listOf("tmux: new" to "c", "split |" to "%", "split —" to "\"", "next" to "n", "zoom" to "z", "detach" to "d")) {
             BarKey(label, onClick = { controller.session?.sendTmux(command) })
         }
+        remoteText?.let { text ->
+            BarKey("Copy", strong = true, onClick = {
+                copySensitive(clipboard, text)
+                controller.clipboardTaken()
+            })
+            Text(preview(text), style = MaterialTheme.typography.bodySmall, maxLines = 1)
+        }
+        BarKey("Paste", onClick = { paste(context, clipboard, controller) })
         BarKey("Close", onClick = onClose)
     }
 }

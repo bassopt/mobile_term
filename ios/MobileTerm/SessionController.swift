@@ -65,6 +65,9 @@ final class ShellSessionController: ObservableObject, Identifiable {
         session = TerminalSession.open(
             dataDir: dataDir,
             prootPath: nil,
+            imagePath: Bundle.main.url(forResource: "rootfs-riscv64.tar.xz", withExtension: nil)?.path,
+            // The app's Documents folder, which the Files app shows.
+            sharedDir: URL.documentsDirectory.path,
             width: max(320, size.width),
             height: max(240, size.height),
             fontPx: fontPx,
@@ -203,7 +206,7 @@ final class SessionStore: ObservableObject {
     }
 
     func newSession() {
-        let controller = ShellSessionController(title: "Debian Trixie \(counter)", dataDir: dataDir)
+        let controller = ShellSessionController(title: "Alpine \(counter)", dataDir: dataDir)
         counter += 1
         sessions.append(controller)
         activeID = controller.id
@@ -234,7 +237,11 @@ final class SessionStore: ObservableObject {
     }
 
     func refreshRootfs() {
-        rootfs = rootfsInfo(dataDir: dataDir)
+        // Measuring disk usage walks the whole rootfs, so keep it off the main thread.
+        let dataDir = dataDir
+        Task {
+            rootfs = await Task.detached { rootfsInfo(dataDir: dataDir) }.value
+        }
     }
 
     func updateDefaultShell(_ shell: String) {
@@ -252,7 +259,7 @@ final class SessionStore: ObservableObject {
         let url = customURL?.trimmingCharacters(in: .whitespacesAndNewlines)
         Task.detached { [weak self] in
             do {
-                try downloadDebianTrixie(
+                try MobileTerm.downloadRootfs(
                     dataDir: dir,
                     customUrl: (url?.isEmpty == false) ? url : nil,
                     callback: ProgressBridge { dl, total, stage in
@@ -266,7 +273,7 @@ final class SessionStore: ObservableObject {
                 )
                 await MainActor.run { [weak self] in
                     self?.downloading = false
-                    self?.downloadStage = "Debian Trixie slim installed"
+                    self?.downloadStage = "Alpine installed"
                     self?.downloadProgress = 1.0
                     self?.refreshRootfs()
                 }
@@ -280,7 +287,7 @@ final class SessionStore: ObservableObject {
     }
 
     func resetRootfs() {
-        try? resetDebianTrixie(dataDir: dataDir)
+        try? MobileTerm.resetRootfs(dataDir: dataDir)
         refreshRootfs()
     }
 }

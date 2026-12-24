@@ -55,7 +55,7 @@ struct RootView: View {
                 ContentUnavailableView {
                     Label("No shell open", systemImage: "terminal")
                 } description: {
-                    Text("Start a new Debian Trixie slim shell.")
+                    Text("Start a new Alpine slim shell.")
                 } actions: {
                     Button("New Shell") {
                         store.newSession()
@@ -77,7 +77,7 @@ private struct SessionsSidebarView: View {
 
     var body: some View {
         List {
-            Section("Debian Trixie Slim") {
+            Section("Alpine Linux") {
                 ForEach(store.sessions) { session in
                     HStack {
                         Button {

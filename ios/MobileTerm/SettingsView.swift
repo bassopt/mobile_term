@@ -5,17 +5,18 @@ struct SettingsView: View {
     @AppStorage(terminalTextSizeKey) private var textSize = defaultTerminalTextSize
     @AppStorage("keepScreenAwake") private var keepScreenAwake = false
     @State private var customMirror = ""
+    @State private var confirmReset = false
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("Debian Trixie Slim") {
+                Section("Alpine Linux") {
                     LabeledContent("Distribution", value: store.rootfs.osRelease)
                     LabeledContent("Architecture", value: store.rootfs.arch)
                     LabeledContent("Binaries", value: store.rootfs.hasNativeBinaries ? "Installed" : "Skeleton only")
                     LabeledContent("Disk usage", value: String(format: "%.1f MB", store.rootfs.diskMb))
 
-                    TextField("Custom rootfs tarball URL (optional)", text: $customMirror)
+                    TextField("Custom rootfs tarball URL (optional, https)", text: $customMirror)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -28,7 +29,7 @@ struct SettingsView: View {
                                 .foregroundStyle(.secondary)
                         }
                     } else {
-                        Button("Download Debian Trixie slim", systemImage: "arrow.down.circle") {
+                        Button("Download plain Alpine (no extra tools)", systemImage: "arrow.down.circle") {
                             store.downloadRootfs(customURL: customMirror)
                         }
                     }
@@ -38,9 +39,14 @@ struct SettingsView: View {
                     }
 
                     Button("Reset rootfs", role: .destructive) {
-                        store.resetRootfs()
+                        confirmReset = true
                     }
                     .disabled(store.downloading)
+                    .confirmationDialog("Reset rootfs?", isPresented: $confirmReset, titleVisibility: .visible) {
+                        Button("Delete everything", role: .destructive) { store.resetRootfs() }
+                    } message: {
+                        Text("This permanently deletes Alpine, installed packages and your files, including /root and /home.")
+                    }
                 }
 
                 Section {

@@ -1,15 +1,16 @@
-//! UniFFI bridge exposing the Debian Trixie slim runtime and GuacaRust-style terminal renderer
+//! UniFFI bridge exposing the Alpine runtime and GuacaRust-style terminal renderer
 //! to Swift (iOS/iPadOS) and Kotlin (Android/Foldables).
 
-use mterm_runtime::apt::run_apt;
+use mterm_runtime::linux::{self, TtyInput};
+#[cfg(all(unix, not(target_os = "ios")))]
+use mterm_runtime::pty_backend::unix_pty::PtySession;
+use mterm_runtime::rootfs::DEFAULT_SOURCE;
 use mterm_runtime::shell::{run_curl, run_wget};
 use mterm_runtime::ssh::{run_interactive_ssh, SshInput};
-use mterm_runtime::{AsyncJob, BuiltinShell, RootfsManager};
+use mterm_runtime::{AsyncJob, BuiltinShell, RootfsArch, RootfsManager};
 use mterm_terminal::keys::{keysym_to_bytes, shortcut_to_bytes, Modifiers};
 use mterm_terminal::surface::DisplaySurface;
 use mterm_terminal::{TerminalEmulator, TerminalOptions};
-#[cfg(all(unix, not(target_os = "ios")))]
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
@@ -70,7 +71,7 @@ pub fn rootfs_info(data_dir: String) -> RootfsInfo {
         arch: st.arch,
         os_release: st.os_release,
         disk_mb: st.disk_bytes as f64 / (1024.0 * 1024.0),
-        default_url: mgr.arch().default_tarball_url().to_string(),
+        default_url: DEFAULT_SOURCE.to_string(),
         default_shell: mgr.default_shell(),
         available_shells: mgr.available_shells(),
     }
@@ -84,7 +85,7 @@ pub fn set_default_shell(data_dir: String, shell: String) -> Result<(), FfiError
 }
 
 #[uniffi::export]
-pub fn download_debian_trixie(
+pub fn download_rootfs(
     data_dir: String,
     custom_url: Option<String>,
     callback: Box<dyn ProgressCallback>,
@@ -98,7 +99,7 @@ pub fn download_debian_trixie(
 }
 
 #[uniffi::export]
-pub fn reset_debian_trixie(data_dir: String) -> Result<(), FfiError> {
+pub fn reset_rootfs(data_dir: String) -> Result<(), FfiError> {
     let mgr = RootfsManager::new(&data_dir);
     mgr.reset().map_err(|e| FfiError::Failure { reason: e.to_string() })
 }
@@ -126,6 +127,8 @@ impl TerminalSession {
     pub fn open(
         data_dir: String,
         proot_path: Option<String>,
+        image_path: Option<String>,
+        shared_dir: Option<String>,
         width: u32,
         height: u32,
         font_px: f32,
@@ -134,8 +137,8 @@ impl TerminalSession {
         let (tx, rx) = mpsc::unbounded_channel();
         let cb: Arc<dyn SessionCallback> = Arc::from(callback);
         runtime().spawn(async move {
-            run_session(data_dir, proot_path, width.max(320), height.max(240), font_px, rx, cb)
-                .await;
+            let (width, height) = (width.max(320), height.max(240));
+            run_session(data_dir, proot_path, image_path, shared_dir, width, height, font_px, rx, cb).await;
         });
         Arc::new(Self { tx: Mutex::new(Some(tx)) })
     }
@@ -189,411 +192,329 @@ impl TerminalSession {
     }
 }
 
+/// Whatever is connected to the terminal in place of the built-in shell.
+enum Remote {
+    Ssh(mpsc::UnboundedSender<SshInput>),
+    Emulator(std::sync::mpsc::Sender<TtyInput>),
+    #[cfg(all(unix, not(target_os = "ios")))]
+    Proot(PtySession, std::fs::File),
+}
+
+impl Remote {
+    fn input(&mut self, data: Vec<u8>) {
+        match self {
+            Self::Ssh(tx) => drop(tx.send(SshInput::Data(data))),
+            Self::Emulator(tx) => drop(tx.send(TtyInput::Data(data))),
+            #[cfg(all(unix, not(target_os = "ios")))]
+            Self::Proot(_, writer) => drop(std::io::Write::write_all(writer, &data)),
+        }
+    }
+
+    fn resize(&mut self, (cols, rows): (u16, u16), width: u32, height: u32) {
+        match self {
+            Self::Ssh(tx) => drop(tx.send(SshInput::Resize { cols, rows, width, height })),
+            Self::Emulator(tx) => drop(tx.send(TtyInput::Resize(cols, rows))),
+            #[cfg(all(unix, not(target_os = "ios")))]
+            Self::Proot(pty, _) => pty.resize(cols, rows),
+        }
+    }
+}
+
+struct Screen {
+    term: TerminalEmulator,
+    surface: DisplaySurface,
+    mods: Modifiers,
+    width: u32,
+    height: u32,
+    rx: mpsc::UnboundedReceiver<ControlEvent>,
+    cb: Arc<dyn SessionCallback>,
+}
+
+impl Screen {
+    fn show(&mut self, data: &[u8]) {
+        self.term.feed_bytes(data);
+        self.flush();
+    }
+
+    fn flush(&mut self) {
+        flush_terminal(&mut self.term, &mut self.surface, &*self.cb);
+    }
+
+    /// Apply a size change, or turn any other event into terminal input.
+    /// `None` means the session was closed.
+    fn event(&mut self, event: Option<ControlEvent>, remote: Option<&mut Remote>) -> Option<Vec<u8>> {
+        match event? {
+            ControlEvent::Disconnect => return None,
+            ControlEvent::Resize(width, height) => {
+                (self.width, self.height) = (width, height);
+                self.term.resize(width, height);
+                self.surface.resize(width, height, self.term.background());
+                self.cb.on_resize(width, height);
+            }
+            ControlEvent::FontSize(px) => self.term.set_font_px(px, self.width, self.height),
+            other => {
+                let bytes = process_input(other, &mut self.term, &mut self.mods, &*self.cb);
+                if !bytes.is_empty() {
+                    self.term.scroll_to_end();
+                }
+                self.flush();
+                return Some(bytes);
+            }
+        }
+        if let Some(remote) = remote {
+            remote.resize(self.term.size(), self.width, self.height);
+        }
+        self.flush();
+        Some(Vec::new())
+    }
+
+    /// Connect the terminal to `remote` until its output ends. `false` if the
+    /// session was closed first.
+    async fn attach(&mut self, mut remote: Remote, output: &mut mpsc::UnboundedReceiver<Vec<u8>>) -> bool {
+        remote.resize(self.term.size(), self.width, self.height);
+        loop {
+            tokio::select! {
+                chunk = output.recv() => {
+                    let Some(chunk) = chunk else { return true };
+                    self.show(&chunk);
+                    // Replies to the program's terminal queries.
+                    let replies = self.term.drain_responses();
+                    if !replies.is_empty() {
+                        remote.input(replies);
+                    }
+                }
+                event = self.rx.recv() => {
+                    let Some(bytes) = self.event(event, Some(&mut remote)) else { return false };
+                    if !bytes.is_empty() {
+                        remote.input(bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Show a command's output until it finishes or Ctrl+C. `None` if the
+    /// session was closed first.
+    async fn wait(
+        &mut self,
+        task: tokio::task::JoinHandle<i32>,
+        output: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+    ) -> Option<i32> {
+        loop {
+            tokio::select! {
+                chunk = output.recv() => {
+                    let Some(chunk) = chunk else { break };
+                    self.show(&chunk);
+                }
+                event = self.rx.recv() => {
+                    let Some(bytes) = self.event(event, None) else {
+                        task.abort();
+                        return None;
+                    };
+                    if bytes.contains(&0x03) {
+                        task.abort();
+                        self.show(b"^C\r\n");
+                        return Some(130);
+                    }
+                }
+            }
+        }
+        Some(task.await.unwrap_or(1))
+    }
+
+    /// Run a command the built-in shell started. `None` if the session was closed.
+    async fn run(&mut self, job: AsyncJob, rootfs: RootfsManager) -> Option<i32> {
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let send = move |s: &str| drop(out_tx.send(s.as_bytes().to_vec()));
+        let task = match job {
+            AsyncJob::Ssh { spec } => {
+                let (in_tx, in_rx) = mpsc::unbounded_channel();
+                let (tx, mut output) = mpsc::unbounded_channel();
+                let (cols, rows) = self.term.size();
+                let (width, height) = (self.width, self.height);
+                let task = tokio::spawn(async move {
+                    let errors = tx.clone();
+                    match run_interactive_ssh(rootfs, spec, cols, rows, width, height, in_rx, tx).await {
+                        Ok(()) => 0,
+                        Err(e) => {
+                            drop(errors.send(format!("\x1b[31m{e}\x1b[0m\r\n").into_bytes()));
+                            255
+                        }
+                    }
+                });
+                if !self.attach(Remote::Ssh(in_tx), &mut output).await {
+                    task.abort();
+                    return None;
+                }
+                return Some(task.await.unwrap_or(255));
+            }
+            AsyncJob::Guest { program, argv, cwd, env } => {
+                if rootfs.arch() != RootfsArch::Riscv64 {
+                    self.show(
+                        b"This shell can't run Linux programs. Download Alpine in Settings, \
+                          then open a new shell.\r\n",
+                    );
+                    return Some(126);
+                }
+                let config = linux::Config {
+                    rootfs: rootfs.root().to_path_buf(),
+                    cwd: cwd.to_string_lossy().into_owned(),
+                    program,
+                    argv,
+                    env,
+                };
+                return self.emulate(config).await;
+            }
+            AsyncJob::Curl { args, cwd } => {
+                tokio::spawn(async move { run_curl(&rootfs, &cwd, &args, send).await })
+            }
+            AsyncJob::Wget { args, cwd } => {
+                tokio::spawn(async move { run_wget(&rootfs, &cwd, &args, send).await })
+            }
+        };
+        self.wait(task, &mut out_rx).await
+    }
+
+    /// Run a program in the RV64 emulator. `None` if the session was closed.
+    async fn emulate(&mut self, config: linux::Config) -> Option<i32> {
+        let (in_tx, in_rx) = std::sync::mpsc::channel();
+        let (out_tx, mut output) = mpsc::unbounded_channel();
+        let (cols, rows) = self.term.size();
+        let task = tokio::task::spawn_blocking(move || linux::run_interactive(config, cols, rows, in_rx, out_tx));
+        // Dropping the input sender, as a closed session does, stops the emulator.
+        if !self.attach(Remote::Emulator(in_tx), &mut output).await {
+            return None;
+        }
+        match task.await {
+            Ok(Ok(result)) => Some(result.exit_code),
+            Ok(Err(e)) => {
+                self.show(format!("\x1b[31m{e}\x1b[0m\r\n").as_bytes());
+                Some(126)
+            }
+            Err(_) => {
+                self.show(b"\x1b[31mThe emulator stopped unexpectedly.\x1b[0m\r\n");
+                Some(139)
+            }
+        }
+    }
+}
+
 async fn run_session(
     data_dir: String,
     proot_path: Option<String>,
-    mut width: u32,
-    mut height: u32,
+    image_path: Option<String>,
+    shared_dir: Option<String>,
+    width: u32,
+    height: u32,
     font_px: f32,
-    mut rx: mpsc::UnboundedReceiver<ControlEvent>,
+    rx: mpsc::UnboundedReceiver<ControlEvent>,
     cb: Arc<dyn SessionCallback>,
 ) {
     let mgr = RootfsManager::new(&data_dir);
     let _ = mgr.ensure_skeleton();
 
     let options = TerminalOptions { font_px: font_px.clamp(8.0, 96.0), ..TerminalOptions::default() };
-    let mut term = TerminalEmulator::new(width, height, options);
-    let mut surface = DisplaySurface::new(width, height);
-    let mut mods = Modifiers::default();
+    let mut screen = Screen {
+        term: TerminalEmulator::new(width, height, options),
+        surface: DisplaySurface::new(width, height),
+        mods: Modifiers::default(),
+        width,
+        height,
+        rx,
+        cb,
+    };
+    screen.cb.on_resize(width, height);
 
-    cb.on_resize(width, height);
+    // First launch: unpack the Alpine that ships with the app.
+    let image = image_path.map(std::path::PathBuf::from).filter(|p| p.is_file());
+    if let Some(image) = image.filter(|_| !mgr.has_native_binaries()) {
+        screen.show(b"Setting up Alpine for the first time...\r\n");
+        let installer = mgr.clone();
+        match tokio::task::spawn_blocking(move || installer.install_bundled(&image)).await {
+            Ok(Ok(())) => screen.show(b"\x1b[2J\x1b[H"),
+            Ok(Err(e)) => screen.show(format!("\x1b[31mSetup failed: {e:#}\x1b[0m\r\n").as_bytes()),
+            Err(_) => screen.show(b"\x1b[31mSetup failed.\x1b[0m\r\n"),
+        }
+    }
 
-    // Try native proot PTY on Android/Linux if both `proot` and Debian Trixie binaries exist.
+    let shared = shared_dir.map(std::path::PathBuf::from);
+    if let Some(Err(e)) = shared.as_deref().map(|dir| mgr.share(dir)) {
+        screen.show(format!("\x1b[31mShared folder unavailable: {e:#}\x1b[0m\r\n").as_bytes());
+    }
+
+    // Android runs the installed Alpine natively under proot.
     #[cfg(all(unix, not(target_os = "ios")))]
-    if let Some(proot) = proot_path.map(PathBuf::from).filter(|p| p.is_file()) {
+    if let Some(proot) = proot_path.map(std::path::PathBuf::from).filter(|p| p.is_file()) {
         if mgr.has_native_binaries() {
-            let (cols, rows) = term.size();
-            let login_shell = mgr.default_shell();
-            if let Ok((pty, mut reader, mut writer)) =
-                mterm_runtime::pty_backend::unix_pty::PtySession::spawn_proot(
-                    &proot,
-                    mgr.root(),
-                    &login_shell,
-                    cols,
-                    rows,
-                )
-            {
-                cb.on_ready("Debian Trixie (proot)".into());
-                let (pty_tx, mut pty_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-                std::thread::spawn(move || {
-                    let mut buf = [0u8; 4096];
-                    loop {
-                        match mterm_runtime::pty_backend::unix_pty::read_chunk(&mut reader, &mut buf) {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => {
-                                if pty_tx.send(buf[..n].to_vec()).is_err() {
-                                    break;
-                                }
+            let (cols, rows) = screen.term.size();
+            match PtySession::spawn_proot(&proot, mgr.root(), shared.as_deref(), &mgr.default_shell(), cols, rows) {
+                Ok((pty, mut reader, writer)) => {
+                    screen.cb.on_ready("Alpine".into());
+                    let (tx, mut output) = mpsc::unbounded_channel();
+                    std::thread::spawn(move || {
+                        let mut buf = [0u8; 16 * 1024];
+                        while let Ok(n @ 1..) = std::io::Read::read(&mut reader, &mut buf) {
+                            if tx.send(buf[..n].to_vec()).is_err() {
+                                break;
                             }
                         }
-                    }
-                });
-                loop {
-                    tokio::select! {
-                        chunk = pty_rx.recv() => {
-                            let Some(chunk) = chunk else { break };
-                            term.feed_bytes(&chunk);
-                            let resp = term.drain_responses();
-                            if !resp.is_empty() {
-                                let _ = mterm_runtime::pty_backend::unix_pty::write_all(&mut writer, &resp);
-                            }
-                            flush_terminal(&mut term, &mut surface, &*cb);
-                        }
-                        ev = rx.recv() => {
-                            let Some(ev) = ev else { break };
-                            match ev {
-                                ControlEvent::Disconnect => break,
-                                ControlEvent::Resize(w, h) => {
-                                    (width, height) = (w, h);
-                                    term.resize(w, h);
-                                    surface.resize(w, h, term.background());
-                                    let (c, r) = term.size();
-                                    pty.resize(c, r);
-                                    cb.on_resize(w, h);
-                                    flush_terminal(&mut term, &mut surface, &*cb);
-                                }
-                                ControlEvent::FontSize(px) => {
-                                    term.set_font_px(px, width, height);
-                                    let (c, r) = term.size();
-                                    pty.resize(c, r);
-                                    flush_terminal(&mut term, &mut surface, &*cb);
-                                }
-                                other => {
-                                    let bytes = process_input(other, &mut term, &mut mods, &*cb);
-                                    if !bytes.is_empty() {
-                                        term.scroll_to_end();
-                                        let _ = mterm_runtime::pty_backend::unix_pty::write_all(&mut writer, &bytes);
-                                    }
-                                    flush_terminal(&mut term, &mut surface, &*cb);
-                                }
-                            }
-                        }
-                    }
+                    });
+                    screen.attach(Remote::Proot(pty, writer), &mut output).await;
+                    screen.cb.on_closed(None);
+                    return;
                 }
-                pty.terminate();
-                cb.on_closed(None);
-                return;
+                Err(e) => screen.show(format!("\x1b[31mCould not start proot: {e:#}\x1b[0m\r\n").as_bytes()),
             }
         }
     }
     #[cfg(target_os = "ios")]
     let _ = proot_path;
 
-    // Built-in Debian Trixie shell + apt/dpkg + OpenSSH + RV64 usermode ELF runner.
+    // iOS can't run downloaded code, so the installed Alpine runs in the emulator.
+    if let Some(shell) = mgr.guest_shell() {
+        screen.cb.on_ready("Alpine".into());
+        let name = shell.rsplit('/').next().unwrap_or("sh");
+        let env = [
+            "HOME=/root",
+            "USER=root",
+            "LOGNAME=root",
+            "TERM=xterm-256color",
+            "COLORTERM=truecolor",
+            "LANG=C.UTF-8",
+            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        ];
+        let config = linux::Config {
+            rootfs: mgr.root().to_path_buf(),
+            cwd: "/root".into(),
+            argv: vec![format!("-{name}")],
+            env: env.map(String::from).into_iter().chain([format!("SHELL={shell}")]).collect(),
+            program: shell,
+        };
+        screen.emulate(config).await;
+        screen.cb.on_closed(None);
+        return;
+    }
+
+    // No Alpine installed yet: a small built-in shell.
     let mut shell = BuiltinShell::new(mgr);
-    cb.on_ready("Debian Trixie".into());
-    term.feed_bytes(&shell.banner());
-    flush_terminal(&mut term, &mut surface, &*cb);
+    screen.cb.on_ready("Built-in shell".into());
+    screen.show(&shell.banner());
 
-    while let Some(ev) = rx.recv().await {
-        match ev {
-            ControlEvent::Disconnect => break,
-            ControlEvent::Resize(w, h) => {
-                (width, height) = (w, h);
-                term.resize(w, h);
-                surface.resize(w, h, term.background());
-                cb.on_resize(w, h);
-                flush_terminal(&mut term, &mut surface, &*cb);
-            }
-            ControlEvent::FontSize(px) => {
-                term.set_font_px(px, width, height);
-                flush_terminal(&mut term, &mut surface, &*cb);
-            }
-            other => {
-                let bytes = process_input(other, &mut term, &mut mods, &*cb);
-                if !bytes.is_empty() {
-                    term.scroll_to_end();
-                    let step = shell.handle_input(&bytes);
-                    if !step.output.is_empty() {
-                        term.feed_bytes(&step.output);
-                        flush_terminal(&mut term, &mut surface, &*cb);
-                    }
-                    if let Some(job) = step.async_job {
-                        let disconnected = run_async_job(
-                            job,
-                            &shell,
-                            &mut term,
-                            &mut surface,
-                            &mut mods,
-                            &mut width,
-                            &mut height,
-                            &mut rx,
-                            &*cb,
-                        )
-                        .await;
-                        if disconnected {
-                            break;
-                        }
-                        if !shell.exited {
-                            term.feed_bytes(shell.prompt().as_bytes());
-                            flush_terminal(&mut term, &mut surface, &*cb);
-                        }
-                    }
-                }
-                flush_terminal(&mut term, &mut surface, &*cb);
-                if shell.exited {
-                    break;
-                }
-            }
+    'session: while !shell.exited {
+        let event = screen.rx.recv().await;
+        let Some(bytes) = screen.event(event, None) else { break };
+        if bytes.is_empty() {
+            continue;
+        }
+        let mut step = shell.handle_input(&bytes);
+        loop {
+            screen.show(&step.output);
+            let Some(job) = step.async_job else { break };
+            let Some(status) = screen.run(job, shell.rootfs().clone()).await else { break 'session };
+            step = shell.resume(status);
         }
     }
-    cb.on_closed(None);
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_async_job(
-    job: AsyncJob,
-    shell: &BuiltinShell,
-    term: &mut TerminalEmulator,
-    surface: &mut DisplaySurface,
-    mods: &mut Modifiers,
-    width: &mut u32,
-    height: &mut u32,
-    rx: &mut mpsc::UnboundedReceiver<ControlEvent>,
-    cb: &dyn SessionCallback,
-) -> bool {
-    let rootfs = shell.rootfs().clone();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-
-    match job {
-        AsyncJob::Ssh { spec } => {
-            let (ssh_in_tx, ssh_in_rx) = mpsc::unbounded_channel::<SshInput>();
-            let (cols, rows) = term.size();
-            let (w, h) = (*width, *height);
-            let out_err = out_tx.clone();
-            let handle = tokio::spawn(async move {
-                if let Err(e) =
-                    run_interactive_ssh(rootfs, spec, cols, rows, w, h, ssh_in_rx, out_tx).await
-                {
-                    let _ = out_err.send(format!("\x1b[31m{e}\x1b[0m\r\n").into_bytes());
-                }
-            });
-
-            loop {
-                tokio::select! {
-                    chunk = out_rx.recv() => {
-                        let Some(chunk) = chunk else { break };
-                        term.feed_bytes(&chunk);
-                        flush_terminal(term, surface, cb);
-                    }
-                    ev = rx.recv() => {
-                        let Some(ev) = ev else {
-                            let _ = ssh_in_tx.send(SshInput::Close);
-                            handle.abort();
-                            return true;
-                        };
-                        match ev {
-                            ControlEvent::Disconnect => {
-                                let _ = ssh_in_tx.send(SshInput::Close);
-                                handle.abort();
-                                return true;
-                            }
-                            ControlEvent::Resize(nw, nh) => {
-                                *width = nw;
-                                *height = nh;
-                                term.resize(nw, nh);
-                                surface.resize(nw, nh, term.background());
-                                let (c, r) = term.size();
-                                let _ = ssh_in_tx.send(SshInput::Resize {
-                                    cols: c,
-                                    rows: r,
-                                    width: nw,
-                                    height: nh,
-                                });
-                                cb.on_resize(nw, nh);
-                                flush_terminal(term, surface, cb);
-                            }
-                            ControlEvent::FontSize(px) => {
-                                term.set_font_px(px, *width, *height);
-                                let (c, r) = term.size();
-                                let _ = ssh_in_tx.send(SshInput::Resize {
-                                    cols: c,
-                                    rows: r,
-                                    width: *width,
-                                    height: *height,
-                                });
-                                flush_terminal(term, surface, cb);
-                            }
-                            other => {
-                                let bytes = process_input(other, term, mods, cb);
-                                if !bytes.is_empty() {
-                                    term.scroll_to_end();
-                                    let _ = ssh_in_tx.send(SshInput::Data(bytes));
-                                }
-                                flush_terminal(term, surface, cb);
-                            }
-                        }
-                    }
-                }
-            }
-            false
-        }
-        AsyncJob::Apt { cmd, args } => {
-            let out_err = out_tx.clone();
-            let handle = tokio::spawn(async move {
-                let res = run_apt(&rootfs, &cmd, &args, |s| {
-                    let _ = out_tx.send(s.as_bytes().to_vec());
-                })
-                .await;
-                if let Err(e) = res {
-                    let _ = out_err.send(format!("\x1b[31mE: {e}\x1b[0m\r\n").into_bytes());
-                }
-            });
-            stream_job_output(handle, &mut out_rx, term, surface, mods, width, height, rx, cb).await
-        }
-        AsyncJob::Curl { args, cwd } => {
-            let handle = tokio::spawn(async move {
-                run_curl(&rootfs, &cwd, &args, |s| {
-                    let _ = out_tx.send(s.as_bytes().to_vec());
-                })
-                .await;
-            });
-            stream_job_output(handle, &mut out_rx, term, surface, mods, width, height, rx, cb).await
-        }
-        AsyncJob::Wget { args, cwd } => {
-            let handle = tokio::spawn(async move {
-                run_wget(&rootfs, &cwd, &args, |s| {
-                    let _ = out_tx.send(s.as_bytes().to_vec());
-                })
-                .await;
-            });
-            stream_job_output(handle, &mut out_rx, term, surface, mods, width, height, rx, cb).await
-        }
-        AsyncJob::Rv64 { binary, argv, cwd, env } => {
-            let (stdin_tx, stdin_rx) = std::sync::mpsc::channel::<Vec<u8>>();
-            let (cols, rows) = term.size();
-            let out_err = out_tx.clone();
-            let handle = tokio::task::spawn_blocking(move || {
-                let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-                let env_refs: Vec<&str> = env.iter().map(String::as_str).collect();
-                if let Err(e) = mterm_runtime::rv64::run_rv64_interactive(
-                    rootfs.root(),
-                    &cwd,
-                    &binary,
-                    &argv_refs,
-                    &env_refs,
-                    cols,
-                    rows,
-                    stdin_rx,
-                    out_tx,
-                ) {
-                    let _ = out_err.send(format!("\x1b[31mRV64 execution error: {e}\x1b[0m\r\n").into_bytes());
-                }
-            });
-            loop {
-                tokio::select! {
-                    chunk = out_rx.recv() => {
-                        let Some(chunk) = chunk else { break };
-                        term.feed_bytes(&chunk);
-                        flush_terminal(term, surface, cb);
-                    }
-                    ev = rx.recv() => {
-                        let Some(ev) = ev else {
-                            drop(stdin_tx);
-                            handle.abort();
-                            return true;
-                        };
-                        match ev {
-                            ControlEvent::Disconnect => {
-                                drop(stdin_tx);
-                                handle.abort();
-                                return true;
-                            }
-                            ControlEvent::Resize(nw, nh) => {
-                                *width = nw;
-                                *height = nh;
-                                term.resize(nw, nh);
-                                surface.resize(nw, nh, term.background());
-                                cb.on_resize(nw, nh);
-                                flush_terminal(term, surface, cb);
-                            }
-                            ControlEvent::FontSize(px) => {
-                                term.set_font_px(px, *width, *height);
-                                flush_terminal(term, surface, cb);
-                            }
-                            other => {
-                                let bytes = process_input(other, term, mods, cb);
-                                if !bytes.is_empty() {
-                                    term.scroll_to_end();
-                                    let _ = stdin_tx.send(bytes);
-                                }
-                                flush_terminal(term, surface, cb);
-                            }
-                        }
-                    }
-                }
-            }
-            false
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn stream_job_output(
-    handle: tokio::task::JoinHandle<()>,
-    out_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
-    term: &mut TerminalEmulator,
-    surface: &mut DisplaySurface,
-    mods: &mut Modifiers,
-    width: &mut u32,
-    height: &mut u32,
-    rx: &mut mpsc::UnboundedReceiver<ControlEvent>,
-    cb: &dyn SessionCallback,
-) -> bool {
-    loop {
-        tokio::select! {
-            chunk = out_rx.recv() => {
-                let Some(chunk) = chunk else { break };
-                term.feed_bytes(&chunk);
-                flush_terminal(term, surface, cb);
-            }
-            ev = rx.recv() => {
-                let Some(ev) = ev else {
-                    handle.abort();
-                    return true;
-                };
-                match ev {
-                    ControlEvent::Disconnect => {
-                        handle.abort();
-                        return true;
-                    }
-                    ControlEvent::Resize(nw, nh) => {
-                        *width = nw;
-                        *height = nh;
-                        term.resize(nw, nh);
-                        surface.resize(nw, nh, term.background());
-                        cb.on_resize(nw, nh);
-                        flush_terminal(term, surface, cb);
-                    }
-                    ControlEvent::FontSize(px) => {
-                        term.set_font_px(px, *width, *height);
-                        flush_terminal(term, surface, cb);
-                    }
-                    other => {
-                        let bytes = process_input(other, term, mods, cb);
-                        if bytes.contains(&0x03) {
-                            handle.abort();
-                            term.feed_bytes(b"^C\r\n");
-                            flush_terminal(term, surface, cb);
-                            return false;
-                        }
-                        flush_terminal(term, surface, cb);
-                    }
-                }
-            }
-        }
-    }
-    false
+    screen.cb.on_closed(None);
 }
 
 fn process_input(

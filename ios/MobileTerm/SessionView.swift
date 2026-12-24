@@ -57,7 +57,7 @@ struct SessionView: View {
     @ViewBuilder private var overlay: some View {
         switch controller.state {
         case .running: EmptyView()
-        case .starting: ProgressView("Starting Debian Trixie…")
+        case .starting: ProgressView("Starting Alpine…")
         case let .closed(error):
             VStack(spacing: 12) {
                 Text("The shell has exited").font(.title2)
@@ -78,15 +78,6 @@ struct SessionView: View {
                 Text(backend).font(.caption).foregroundStyle(Color(red: 0.29, green: 0.87, blue: 0.50))
             }
             Button("Keyboard", systemImage: "keyboard") { keyboardShown.toggle() }
-            if let text = controller.clipboard {
-                Button("Copy", systemImage: "doc.on.doc") {
-                    copyToPasteboard(text)
-                    controller.clipboardTaken()
-                }
-                .buttonStyle(.borderedProminent)
-                Text(preview(text)).font(.caption).lineLimit(1).frame(maxWidth: 180)
-            }
-            Button("Paste", systemImage: "doc.on.clipboard") { controller.paste() }
             Button(control ? "Ctrl ✓" : "Ctrl") { control.toggle() }
             Button(alt ? "Alt ✓" : "Alt") { alt.toggle() }
             Button("Esc") { press(Keysym.escape) }
@@ -106,6 +97,15 @@ struct SessionView: View {
                 Button("Zoom") { tmux("z") }
                 Button("Detach") { tmux("d") }
             }
+            if let text = controller.clipboard {
+                Button("Copy", systemImage: "doc.on.doc") {
+                    copyToPasteboard(text)
+                    controller.clipboardTaken()
+                }
+                .buttonStyle(.borderedProminent)
+                Text(preview(text)).font(.caption).lineLimit(1).frame(maxWidth: 180)
+            }
+            Button("Paste", systemImage: "doc.on.clipboard") { controller.paste() }
             Button("Close", systemImage: "xmark", action: onClose)
         }
         .buttonStyle(.bordered)

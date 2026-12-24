@@ -1,6 +1,8 @@
 //! Pure-Rust OpenSSH client (`ssh`, `ssh-keygen`) powered by `russh`.
 //! Works natively on both iOS/iPadOS and Android without requiring external binaries.
 
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use crate::rootfs::RootfsManager;
 use anyhow::{bail, Context, Result};
 use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
@@ -71,7 +73,11 @@ pub fn parse_ssh_args(args: &[String], default_user: &str) -> Result<SshSpec> {
                         .clone(),
                 );
             }
-            "-o" | "-F" | "-J" | "-L" | "-R" | "-D" | "-c" | "-m" => {
+            // Ignoring these would connect differently from what was asked.
+            "-F" | "-J" | "-L" | "-R" | "-D" => {
+                bail!("ssh: option {a} is not supported by the built-in client; install Alpine for OpenSSH");
+            }
+            "-o" | "-c" | "-m" => {
                 i += 1; // skip option value
             }
             s if s.starts_with('-') => {
@@ -125,10 +131,10 @@ pub fn parse_ssh_args(args: &[String], default_user: &str) -> Result<SshSpec> {
     })
 }
 
-/// Generate an Ed25519 SSH keypair inside the Debian rootfs (default `/root/.ssh/id_ed25519`).
+/// Generate an Ed25519 SSH keypair inside the rootfs (default `/root/.ssh/id_ed25519`).
 pub fn run_ssh_keygen(rootfs: &RootfsManager, cwd: &Path, args: &[String]) -> Result<String> {
     let mut out_guest = PathBuf::from("/root/.ssh/id_ed25519");
-    let mut comment = "root@debian-trixie".to_string();
+    let mut comment = "root@alpine".to_string();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -158,7 +164,7 @@ pub fn run_ssh_keygen(rootfs: &RootfsManager, cwd: &Path, args: &[String]) -> Re
         i += 1;
     }
 
-    let priv_host = rootfs.root().join(out_guest.strip_prefix("/").unwrap_or(&out_guest));
+    let priv_host = crate::vfs::host_path(rootfs.root(), "/", &out_guest.to_string_lossy());
     if let Some(parent) = priv_host.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -176,12 +182,16 @@ pub fn run_ssh_keygen(rootfs: &RootfsManager, cwd: &Path, args: &[String]) -> Re
         key.public_key().public_key_base64()
     );
 
-    fs::write(&priv_host, pem.as_bytes())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&priv_host, fs::Permissions::from_mode(0o600));
+    if priv_host.symlink_metadata().is_ok() || pub_host.symlink_metadata().is_ok() {
+        bail!("ssh-keygen: {} already exists; remove it or choose another -f path", out_guest.display());
     }
+    // Private from the moment it exists.
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&priv_host)?
+        .write_all(pem.as_bytes())?;
     fs::write(&pub_host, pub_line.as_bytes())?;
 
     let fp = key.fingerprint(russh::keys::HashAlg::Sha256);
@@ -198,6 +208,7 @@ pub fn run_ssh_keygen(rootfs: &RootfsManager, cwd: &Path, args: &[String]) -> Re
 
 struct ClientHandler {
     known_hosts_path: PathBuf,
+    messages: mpsc::UnboundedSender<Vec<u8>>,
     host: String,
     port: u16,
 }
@@ -224,17 +235,69 @@ impl client::Handler for ClientHandler {
         } else {
             format!("[{}]:{}", self.host, self.port)
         };
-        if let Some(p) = self.known_hosts_path.parent() {
-            let _ = fs::create_dir_all(p);
-        }
         let existing = fs::read_to_string(&self.known_hosts_path).unwrap_or_default();
-        let line = format!("{host_entry} {alg} {b64}\n");
-        if !existing.contains(&b64) {
-            let mut next = existing;
-            next.push_str(&line);
-            let _ = fs::write(&self.known_hosts_path, next);
+        match check_known_hosts(&existing, &host_entry, &b64) {
+            HostKey::Known => Ok(true),
+            // First contact: remember the key.
+            HostKey::New => {
+                if let Some(p) = self.known_hosts_path.parent() {
+                    let _ = fs::create_dir_all(p);
+                }
+                let separator = if existing.is_empty() || existing.ends_with('\n') { "" } else { "\n" };
+                let next = format!("{existing}{separator}{host_entry} {alg} {b64}\n");
+                let _ = fs::write(&self.known_hosts_path, next);
+                Ok(true)
+            }
+            HostKey::Changed => {
+                let _ = self.messages.send(
+                    format!(
+                        "\x1b[1;31mWARNING: the host key of {host_entry} has changed!\x1b[0m\r\n\
+                         Someone may be intercepting the connection. If the change is expected,\r\n\
+                         remove the old line from /root/.ssh/known_hosts and try again.\r\n"
+                    )
+                    .into_bytes(),
+                );
+                Ok(false)
+            }
         }
-        Ok(true)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum HostKey {
+    Known,
+    New,
+    Changed,
+}
+
+fn check_known_hosts(known_hosts: &str, host: &str, key: &str) -> HostKey {
+    let mut result = HostKey::New;
+    for line in known_hosts.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(hosts), Some(_algorithm), Some(recorded)) = (fields.next(), fields.next(), fields.next()) else {
+            continue;
+        };
+        if !hosts.split(',').any(|h| h == host) {
+            continue;
+        }
+        if recorded == key {
+            return HostKey::Known;
+        }
+        result = HostKey::Changed;
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_changed_host_key_is_rejected() {
+        let known = "example.com,10.0.0.1 ssh-ed25519 AAAA\n";
+        assert_eq!(check_known_hosts(known, "example.com", "AAAA"), HostKey::Known);
+        assert_eq!(check_known_hosts(known, "10.0.0.1", "BBBB"), HostKey::Changed);
+        assert_eq!(check_known_hosts(known, "other.org", "AAAA"), HostKey::New);
     }
 }
 
@@ -275,7 +338,8 @@ pub async fn run_interactive_ssh(
     config.nodelay = true;
     config.keepalive_interval = Some(std::time::Duration::from_secs(30));
     let handler = ClientHandler {
-        known_hosts_path: rootfs.root().join("root/.ssh/known_hosts"),
+        known_hosts_path: crate::vfs::host_path(rootfs.root(), "/", "/root/.ssh/known_hosts"),
+        messages: out_tx.clone(),
         host: spec.host.clone(),
         port: spec.port,
     };
@@ -290,8 +354,7 @@ pub async fn run_interactive_ssh(
     // 1. Try public-key authentication first if a key exists.
     let mut authed = false;
     let key_candidates: Vec<PathBuf> = if let Some(ref p) = spec.identity_file {
-        let rel = p.trim_start_matches('/');
-        vec![rootfs.root().join(rel)]
+        vec![crate::vfs::host_path(rootfs.root(), "/root", p)]
     } else {
         vec![
             rootfs.root().join("root/.ssh/id_ed25519"),
