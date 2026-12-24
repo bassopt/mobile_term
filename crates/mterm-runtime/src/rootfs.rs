@@ -386,6 +386,111 @@ impl RootfsManager {
             || self.root.join("usr/bin/dash").exists()
     }
 
+    /// Return the default login shell for `root` from `/etc/passwd` (defaults to `/bin/bash`).
+    pub fn default_shell(&self) -> String {
+        if let Ok(passwd) = fs::read_to_string(self.root.join("etc/passwd")) {
+            for line in passwd.lines() {
+                if let Some(rest) = line.strip_prefix("root:") {
+                    if let Some(shell) = rest.rsplit(':').next() {
+                        let shell = shell.trim();
+                        if !shell.is_empty() {
+                            return shell.to_string();
+                        }
+                    }
+                }
+            }
+        }
+        "/bin/bash".into()
+    }
+
+    /// Update `root`'s login shell in `/etc/passwd` (standard `chsh` behavior).
+    pub fn set_default_shell(&self, shell: &str) -> Result<()> {
+        let shell = shell.trim();
+        if shell.is_empty() || !shell.starts_with('/') {
+            bail!("invalid shell path: {shell}");
+        }
+        self.ensure_skeleton()?;
+        let passwd_path = self.root.join("etc/passwd");
+        let existing = fs::read_to_string(&passwd_path)
+            .unwrap_or_else(|_| "root:x:0:0:root:/root:/bin/bash\n".into());
+        let mut updated = false;
+        let mut lines: Vec<String> = existing
+            .lines()
+            .map(|line| {
+                if line.starts_with("root:") {
+                    let mut fields: Vec<&str> = line.split(':').collect();
+                    if fields.len() >= 7 {
+                        fields[6] = shell;
+                        updated = true;
+                        return fields.join(":");
+                    }
+                }
+                line.to_string()
+            })
+            .collect();
+        if !updated {
+            lines.insert(0, format!("root:x:0:0:root:/root:{shell}"));
+        }
+        fs::write(&passwd_path, lines.join("\n") + "\n")?;
+        Ok(())
+    }
+
+    /// List installed / available shells from `/etc/shells` and common rootfs paths.
+    pub fn available_shells(&self) -> Vec<String> {
+        let mut seen_names = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        let mut push_unique = |path: &str| {
+            let trimmed = path.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || !trimmed.starts_with('/') {
+                return;
+            }
+            let base = Path::new(trimmed)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(trimmed)
+                .to_string();
+            if base == "rbash" || base == "nologin" {
+                return;
+            }
+            if seen_names.insert(base) {
+                out.push(trimmed.to_string());
+            }
+        };
+
+        // Always offer the built-in supported shells first
+        push_unique("/bin/bash");
+        push_unique("/usr/bin/zsh");
+        push_unique("/bin/sh");
+
+        // Also include any additional shells installed into the rootfs (e.g. fish, dash, ash, ksh)
+        for candidate in [
+            "/usr/bin/fish",
+            "/bin/dash",
+            "/usr/bin/ash",
+            "/usr/bin/ksh",
+            "/usr/bin/mksh",
+            "/usr/bin/nu",
+        ] {
+            let rel = candidate.trim_start_matches('/');
+            if self.root.join(rel).exists() {
+                push_unique(candidate);
+            }
+        }
+        if let Ok(text) = fs::read_to_string(self.root.join("etc/shells")) {
+            for line in text.lines() {
+                let p = line.trim();
+                if p.starts_with('/') && self.root.join(p.trim_start_matches('/')).exists() {
+                    push_unique(p);
+                }
+            }
+        }
+        let current = self.default_shell();
+        if !out.contains(&current) {
+            out.push(current);
+        }
+        out
+    }
+
     pub fn status(&self) -> RootfsStatus {
         let os_release = fs::read_to_string(self.root.join("etc/os-release"))
             .unwrap_or_else(|_| "Debian GNU/Linux 13 (trixie) [not initialized]".into());

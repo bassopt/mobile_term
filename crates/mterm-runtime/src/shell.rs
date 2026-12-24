@@ -31,6 +31,7 @@ pub enum AsyncJob {
     Curl { args: Vec<String>, cwd: PathBuf },
     Wget { args: Vec<String>, cwd: PathBuf },
     Ssh { spec: SshSpec },
+    Rv64 { binary: PathBuf, argv: Vec<String>, cwd: PathBuf, env: Vec<String> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,11 +59,17 @@ pub struct BuiltinShell {
 impl BuiltinShell {
     pub fn new(rootfs: RootfsManager) -> Self {
         let _ = rootfs.ensure_skeleton();
+        let default_shell = rootfs.default_shell();
+        let flavor = if default_shell.ends_with("zsh") {
+            ShellFlavor::Zsh
+        } else {
+            ShellFlavor::Bash
+        };
         let mut env = BTreeMap::new();
         env.insert("HOME".into(), "/root".into());
         env.insert("USER".into(), "root".into());
         env.insert("LOGNAME".into(), "root".into());
-        env.insert("SHELL".into(), "/bin/bash".into());
+        env.insert("SHELL".into(), default_shell);
         env.insert("TERM".into(), "xterm-256color".into());
         env.insert("COLORTERM".into(), "truecolor".into());
         env.insert("CLICOLOR".into(), "1".into());
@@ -81,7 +88,7 @@ impl BuiltinShell {
             cwd: PathBuf::from("/root"),
             env,
             aliases,
-            flavor: ShellFlavor::Bash,
+            flavor,
             started_at: Instant::now(),
             last_status: 0,
             line: String::new(),
@@ -92,13 +99,27 @@ impl BuiltinShell {
             exited: false,
         };
         shell.source_rc_file("/etc/profile");
-        shell.source_rc_file("/etc/bash.bashrc");
-        shell.source_rc_file("/root/.bashrc");
+        match flavor {
+            ShellFlavor::Bash => {
+                shell.source_rc_file("/etc/bash.bashrc");
+                shell.source_rc_file("/root/.bashrc");
+            }
+            ShellFlavor::Zsh => {
+                shell.source_rc_file("/root/.zshrc");
+            }
+        }
         shell
     }
 
-    /// Source exports and aliases from an rc file (e.g. `/root/.bashrc` or `/root/.zshrc`).
+    /// Source exports, aliases, and `source`/`.` includes from an rc file (e.g. `/root/.bashrc` or `/root/.zshrc`).
     fn source_rc_file(&mut self, guest_path: &str) -> bool {
+        self.source_rc_depth(guest_path, 0)
+    }
+
+    fn source_rc_depth(&mut self, guest_path: &str, depth: usize) -> bool {
+        if depth > 4 {
+            return false;
+        }
         let host = self.guest_to_host(&self.resolve_guest(guest_path));
         let Ok(content) = fs::read_to_string(&host) else {
             return false;
@@ -118,10 +139,20 @@ impl BuiltinShell {
             {
                 continue;
             }
-            if let Some(rest) = line.strip_prefix("export ") {
+            if let Some(rest) = line.strip_prefix("source ").or_else(|| line.strip_prefix(". ")) {
+                let target = self.expand_env_inline(&unquote(rest.trim()));
+                if !target.is_empty() {
+                    self.source_rc_depth(&target, depth + 1);
+                }
+            } else if let Some(rest) = line.strip_prefix("export ") {
                 if let Some((k, v)) = rest.split_once('=') {
                     let k = k.trim();
-                    let v = unquote(v.trim());
+                    let raw_v = v.trim();
+                    let v = if raw_v.starts_with('\'') && raw_v.ends_with('\'') {
+                        unquote(raw_v)
+                    } else {
+                        self.expand_env_inline(&unquote(raw_v))
+                    };
                     if !k.is_empty() {
                         self.env.insert(k.to_string(), v);
                     }
@@ -141,11 +172,51 @@ impl BuiltinShell {
             } else if let Some((k, v)) = line.split_once('=') {
                 let k = k.trim();
                 if !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                    self.env.insert(k.to_string(), unquote(v.trim()));
+                    let raw_v = v.trim();
+                    let val = if raw_v.starts_with('\'') && raw_v.ends_with('\'') {
+                        unquote(raw_v)
+                    } else {
+                        self.expand_env_inline(&unquote(raw_v))
+                    };
+                    self.env.insert(k.to_string(), val);
                 }
             }
         }
         true
+    }
+
+    fn expand_env_inline(&self, s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let chars: Vec<char> = s.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] == '$' && i + 1 < chars.len() {
+                if chars[i + 1] == '{' {
+                    if let Some(end) = chars[i + 2..].iter().position(|&c| c == '}') {
+                        let name: String = chars[i + 2..i + 2 + end].iter().collect();
+                        if let Some(v) = self.env.get(&name) {
+                            out.push_str(v);
+                        }
+                        i += 3 + end;
+                        continue;
+                    }
+                } else if chars[i + 1].is_ascii_alphabetic() || chars[i + 1] == '_' {
+                    let mut j = i + 1;
+                    while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+                        j += 1;
+                    }
+                    let name: String = chars[i + 1..j].iter().collect();
+                    if let Some(v) = self.env.get(&name) {
+                        out.push_str(v);
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+            out.push(chars[i]);
+            i += 1;
+        }
+        out
     }
 
     pub fn rootfs(&self) -> &RootfsManager {
@@ -173,6 +244,10 @@ impl BuiltinShell {
 
     pub fn prompt(&self) -> String {
         let home = self.env.get("HOME").map(String::as_str).unwrap_or("/root");
+        let user = self.env.get("USER").map(String::as_str).unwrap_or("root");
+        let host = fs::read_to_string(self.rootfs.root().join("etc/hostname"))
+            .unwrap_or_else(|_| "debian-trixie".into());
+        let host = host.trim();
         let display = if self.cwd == Path::new(home) {
             "~".to_string()
         } else if let Some(rest) = self.cwd.to_string_lossy().strip_prefix(&format!("{home}/")) {
@@ -180,12 +255,24 @@ impl BuiltinShell {
         } else {
             self.cwd.display().to_string()
         };
+        let basename = self
+            .cwd
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "/".into());
+
         match self.flavor {
             ShellFlavor::Bash => {
-                format!("\x1b[1;32mroot@trixie\x1b[0m:\x1b[1;34m{display}\x1b[0m# ")
+                if let Some(ps1) = self.env.get("PS1").filter(|s| !s.is_empty()) {
+                    return render_bash_ps1(ps1, user, host, &display, &basename);
+                }
+                format!("\x1b[1;32m{user}@{host}\x1b[0m:\x1b[1;34m{display}\x1b[0m# ")
             }
             ShellFlavor::Zsh => {
-                format!("\x1b[1;32mroot@trixie\x1b[0m \x1b[1;36m{display}\x1b[0m \x1b[1;35m%\x1b[0m ")
+                if let Some(prompt) = self.env.get("PROMPT").filter(|s| !s.is_empty()) {
+                    return render_zsh_prompt(prompt, user, host, &display, &self.cwd.display().to_string());
+                }
+                format!("\x1b[1;32m{user}@{host}\x1b[0m \x1b[1;36m{display}\x1b[0m \x1b[1;35m%\x1b[0m ")
             }
         }
     }
@@ -561,6 +648,7 @@ impl BuiltinShell {
             "false" => (String::new(), 1, None),
             "bash" | "sh" => self.cmd_subshell(ShellFlavor::Bash, args),
             "zsh" => self.cmd_subshell(ShellFlavor::Zsh, args),
+            "chsh" => self.cmd_chsh(args),
             "source" | "." => {
                 let Some(path) = args.first() else {
                     return ("source: filename argument required\n".into(), 2, None);
@@ -852,10 +940,23 @@ impl BuiltinShell {
                 if let Some(bin_host) = self.find_in_path(other) {
                     if let Ok(bytes) = fs::read(&bin_host) {
                         if Rv64Machine::is_rv64_elf(&bytes) {
-                            let mut argv_refs = vec![other];
-                            argv_refs.extend(args.iter().map(String::as_str));
+                            let mut argv_owned = vec![other.to_string()];
+                            argv_owned.extend(args.iter().cloned());
                             let env_owned: Vec<String> =
                                 self.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                            if stdin.is_none() {
+                                return (
+                                    String::new(),
+                                    0,
+                                    Some(AsyncJob::Rv64 {
+                                        binary: bin_host,
+                                        argv: argv_owned,
+                                        cwd: self.cwd.clone(),
+                                        env: env_owned,
+                                    }),
+                                );
+                            }
+                            let argv_refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
                             let env_refs: Vec<&str> = env_owned.iter().map(String::as_str).collect();
                             match run_rv64_file(
                                 self.rootfs.root(),
@@ -954,6 +1055,42 @@ impl BuiltinShell {
             }
         }
         (String::new(), 0, None)
+    }
+
+    fn cmd_chsh(&mut self, args: &[String]) -> (String, i32, Option<AsyncJob>) {
+        if args.iter().any(|a| a == "-l" || a == "--list-shells") {
+            let list = self.rootfs.available_shells().join("\n");
+            return (format!("{list}\n"), 0, None);
+        }
+        let target = args
+            .windows(2)
+            .find(|w| w[0] == "-s" || w[0] == "--shell")
+            .map(|w| w[1].as_str())
+            .or_else(|| args.first().filter(|a| !a.starts_with('-')).map(String::as_str));
+        let Some(shell_path) = target else {
+            return (
+                format!(
+                    "Current default shell: {}\nUsage: chsh -s <shell> | chsh -l\n",
+                    self.rootfs.default_shell()
+                ),
+                0,
+                None,
+            );
+        };
+        match self.rootfs.set_default_shell(shell_path) {
+            Ok(()) => {
+                self.env.insert("SHELL".into(), shell_path.to_string());
+                if shell_path.ends_with("zsh") {
+                    self.flavor = ShellFlavor::Zsh;
+                    self.source_rc_file("/root/.zshrc");
+                } else if shell_path.ends_with("bash") || shell_path.ends_with("sh") {
+                    self.flavor = ShellFlavor::Bash;
+                    self.source_rc_file("/root/.bashrc");
+                }
+                (format!("Default shell changed to {shell_path}\n"), 0, None)
+            }
+            Err(e) => (format!("chsh: {e}\n"), 1, None),
+        }
     }
 
     fn cmd_df(&self, args: &[String]) -> String {
@@ -1990,4 +2127,133 @@ fn next_char_boundary(s: &str, idx: usize) -> usize {
         i += 1;
     }
     i
+}
+
+fn render_bash_ps1(ps1: &str, user: &str, host: &str, cwd_tilde: &str, basename: &str) -> String {
+    let cleaned = ps1.replace("${debian_chroot:+($debian_chroot)}", "");
+    let mut out = String::with_capacity(cleaned.len() + 16);
+    let chars: Vec<char> = cleaned.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            match chars[i + 1] {
+                '[' | ']' => {
+                    i += 2;
+                    continue;
+                }
+                'e' => {
+                    out.push('\x1b');
+                    i += 2;
+                    continue;
+                }
+                'a' => {
+                    out.push('\x07');
+                    i += 2;
+                    continue;
+                }
+                '0' if i + 3 < chars.len() && chars[i + 2] == '3' && chars[i + 3] == '3' => {
+                    out.push('\x1b');
+                    i += 4;
+                    continue;
+                }
+                '0' if i + 3 < chars.len() && chars[i + 2] == '0' && chars[i + 3] == '7' => {
+                    out.push('\x07');
+                    i += 4;
+                    continue;
+                }
+                'u' => out.push_str(user),
+                'h' => out.push_str(host.split('.').next().unwrap_or(host)),
+                'H' => out.push_str(host),
+                'w' => out.push_str(cwd_tilde),
+                'W' => out.push_str(basename),
+                '$' => out.push(if user == "root" { '#' } else { '$' }),
+                'n' => out.push_str("\r\n"),
+                't' => out.push_str(&Local::now().format("%H:%M:%S").to_string()),
+                '\\' => out.push('\\'),
+                other => {
+                    out.push('\\');
+                    out.push(other);
+                }
+            }
+            i += 2;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn render_zsh_prompt(prompt: &str, user: &str, host: &str, cwd_tilde: &str, cwd_full: &str) -> String {
+    let mut out = String::with_capacity(prompt.len() + 16);
+    let chars: Vec<char> = prompt.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '%' && i + 1 < chars.len() {
+            match chars[i + 1] {
+                'n' => out.push_str(user),
+                'm' => out.push_str(host.split('.').next().unwrap_or(host)),
+                'M' => out.push_str(host),
+                '~' => out.push_str(cwd_tilde),
+                '/' | 'd' => out.push_str(cwd_full),
+                '#' => out.push(if user == "root" { '#' } else { '%' }),
+                'B' => out.push_str("\x1b[1m"),
+                'b' => out.push_str("\x1b[22m"),
+                'f' => out.push_str("\x1b[39m"),
+                'k' => out.push_str("\x1b[49m"),
+                '*' => out.push_str(&Local::now().format("%H:%M:%S").to_string()),
+                'F' if i + 2 < chars.len() && chars[i + 2] == '{' => {
+                    if let Some(end) = chars[i + 3..].iter().position(|&c| c == '}') {
+                        let color: String = chars[i + 3..i + 3 + end].iter().collect();
+                        out.push_str(&zsh_color_code(&color));
+                        i += 4 + end;
+                        continue;
+                    }
+                }
+                '%' => out.push('%'),
+                other => {
+                    out.push('%');
+                    out.push(other);
+                }
+            }
+            i += 2;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn zsh_color_code(color: &str) -> String {
+    match color.to_ascii_lowercase().as_str() {
+        "black" => "\x1b[30m".into(),
+        "red" => "\x1b[31m".into(),
+        "green" => "\x1b[32m".into(),
+        "yellow" => "\x1b[33m".into(),
+        "blue" => "\x1b[34m".into(),
+        "magenta" => "\x1b[35m".into(),
+        "cyan" => "\x1b[36m".into(),
+        "white" => "\x1b[37m".into(),
+        num => {
+            if let Ok(n) = num.parse::<u8>() {
+                format!("\x1b[38;5;{n}m")
+            } else {
+                "\x1b[39m".into()
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_debian_osc_title_ps1_with_bel() {
+        let ps1 = r"\[\e]0;${debian_chroot:+($debian_chroot)}\u@\h: \w\a\]\[\033[01;32m\]\u@\h\[\033[00m\]:\[\033[01;34m\]\w\[\033[00m\]\$ ";
+        let rendered = render_bash_ps1(ps1, "root", "debian-trixie", "~", "root");
+        assert!(rendered.contains('\x07'), "BEL terminator missing");
+        assert!(rendered.ends_with("root@debian-trixie\x1b[00m:\x1b[01;34m~\x1b[00m# "));
+    }
 }

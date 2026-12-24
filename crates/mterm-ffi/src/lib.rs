@@ -30,6 +30,8 @@ pub struct RootfsInfo {
     pub os_release: String,
     pub disk_mb: f64,
     pub default_url: String,
+    pub default_shell: String,
+    pub available_shells: Vec<String>,
 }
 
 #[uniffi::export(callback_interface)]
@@ -69,7 +71,16 @@ pub fn rootfs_info(data_dir: String) -> RootfsInfo {
         os_release: st.os_release,
         disk_mb: st.disk_bytes as f64 / (1024.0 * 1024.0),
         default_url: mgr.arch().default_tarball_url().to_string(),
+        default_shell: mgr.default_shell(),
+        available_shells: mgr.available_shells(),
     }
+}
+
+#[uniffi::export]
+pub fn set_default_shell(data_dir: String, shell: String) -> Result<(), FfiError> {
+    let mgr = RootfsManager::new(&data_dir);
+    mgr.set_default_shell(&shell)
+        .map_err(|e| FfiError::Failure { reason: e.to_string() })
 }
 
 #[uniffi::export]
@@ -202,10 +213,12 @@ async fn run_session(
     if let Some(proot) = proot_path.map(PathBuf::from).filter(|p| p.is_file()) {
         if mgr.has_native_binaries() {
             let (cols, rows) = term.size();
+            let login_shell = mgr.default_shell();
             if let Ok((pty, mut reader, mut writer)) =
                 mterm_runtime::pty_backend::unix_pty::PtySession::spawn_proot(
                     &proot,
                     mgr.root(),
+                    &login_shell,
                     cols,
                     rows,
                 )
@@ -455,6 +468,72 @@ async fn run_async_job(
                 .await;
             });
             stream_job_output(handle, &mut out_rx, term, surface, mods, width, height, rx, cb).await
+        }
+        AsyncJob::Rv64 { binary, argv, cwd, env } => {
+            let (stdin_tx, stdin_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+            let (cols, rows) = term.size();
+            let out_err = out_tx.clone();
+            let handle = tokio::task::spawn_blocking(move || {
+                let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+                let env_refs: Vec<&str> = env.iter().map(String::as_str).collect();
+                if let Err(e) = mterm_runtime::rv64::run_rv64_interactive(
+                    rootfs.root(),
+                    &cwd,
+                    &binary,
+                    &argv_refs,
+                    &env_refs,
+                    cols,
+                    rows,
+                    stdin_rx,
+                    out_tx,
+                ) {
+                    let _ = out_err.send(format!("\x1b[31mRV64 execution error: {e}\x1b[0m\r\n").into_bytes());
+                }
+            });
+            loop {
+                tokio::select! {
+                    chunk = out_rx.recv() => {
+                        let Some(chunk) = chunk else { break };
+                        term.feed_bytes(&chunk);
+                        flush_terminal(term, surface, cb);
+                    }
+                    ev = rx.recv() => {
+                        let Some(ev) = ev else {
+                            drop(stdin_tx);
+                            handle.abort();
+                            return true;
+                        };
+                        match ev {
+                            ControlEvent::Disconnect => {
+                                drop(stdin_tx);
+                                handle.abort();
+                                return true;
+                            }
+                            ControlEvent::Resize(nw, nh) => {
+                                *width = nw;
+                                *height = nh;
+                                term.resize(nw, nh);
+                                surface.resize(nw, nh, term.background());
+                                cb.on_resize(nw, nh);
+                                flush_terminal(term, surface, cb);
+                            }
+                            ControlEvent::FontSize(px) => {
+                                term.set_font_px(px, *width, *height);
+                                flush_terminal(term, surface, cb);
+                            }
+                            other => {
+                                let bytes = process_input(other, term, mods, cb);
+                                if !bytes.is_empty() {
+                                    term.scroll_to_end();
+                                    let _ = stdin_tx.send(bytes);
+                                }
+                                flush_terminal(term, surface, cb);
+                            }
+                        }
+                    }
+                }
+            }
+            false
         }
     }
 }

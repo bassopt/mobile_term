@@ -810,6 +810,8 @@ internal open class UniffiVTableCallbackInterfaceSessionCallback(
 
 
 
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -865,6 +867,8 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_mterm_ffi_fn_func_rootfs_info(`dataDir`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_mterm_ffi_fn_func_set_default_shell(`dataDir`: RustBuffer.ByValue,`shell`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     fun ffi_mterm_ffi_rustbuffer_alloc(`size`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun ffi_mterm_ffi_rustbuffer_from_bytes(`bytes`: ForeignBytes.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -983,6 +987,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_mterm_ffi_checksum_func_rootfs_info(
     ): Short
+    fun uniffi_mterm_ffi_checksum_func_set_default_shell(
+    ): Short
     fun uniffi_mterm_ffi_checksum_method_terminalsession_disconnect(
     ): Short
     fun uniffi_mterm_ffi_checksum_method_terminalsession_resize(
@@ -1039,6 +1045,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_mterm_ffi_checksum_func_rootfs_info() != 34662.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_mterm_ffi_checksum_func_set_default_shell() != 28271.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_mterm_ffi_checksum_method_terminalsession_disconnect() != 36180.toShort()) {
@@ -1747,7 +1756,9 @@ data class RootfsInfo (
     var `arch`: kotlin.String, 
     var `osRelease`: kotlin.String, 
     var `diskMb`: kotlin.Double, 
-    var `defaultUrl`: kotlin.String
+    var `defaultUrl`: kotlin.String, 
+    var `defaultShell`: kotlin.String, 
+    var `availableShells`: List<kotlin.String>
 ) {
     
     companion object
@@ -1765,6 +1776,8 @@ public object FfiConverterTypeRootfsInfo: FfiConverterRustBuffer<RootfsInfo> {
             FfiConverterString.read(buf),
             FfiConverterDouble.read(buf),
             FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterSequenceString.read(buf),
         )
     }
 
@@ -1774,7 +1787,9 @@ public object FfiConverterTypeRootfsInfo: FfiConverterRustBuffer<RootfsInfo> {
             FfiConverterString.allocationSize(value.`arch`) +
             FfiConverterString.allocationSize(value.`osRelease`) +
             FfiConverterDouble.allocationSize(value.`diskMb`) +
-            FfiConverterString.allocationSize(value.`defaultUrl`)
+            FfiConverterString.allocationSize(value.`defaultUrl`) +
+            FfiConverterString.allocationSize(value.`defaultShell`) +
+            FfiConverterSequenceString.allocationSize(value.`availableShells`)
     )
 
     override fun write(value: RootfsInfo, buf: ByteBuffer) {
@@ -1784,6 +1799,8 @@ public object FfiConverterTypeRootfsInfo: FfiConverterRustBuffer<RootfsInfo> {
             FfiConverterString.write(value.`osRelease`, buf)
             FfiConverterDouble.write(value.`diskMb`, buf)
             FfiConverterString.write(value.`defaultUrl`, buf)
+            FfiConverterString.write(value.`defaultShell`, buf)
+            FfiConverterSequenceString.write(value.`availableShells`, buf)
     }
 }
 
@@ -2109,6 +2126,34 @@ public object FfiConverterSequenceUInt: FfiConverterRustBuffer<List<kotlin.UInt>
         }
     }
 }
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.String>> {
+    override fun read(buf: ByteBuffer): List<kotlin.String> {
+        val len = buf.getInt()
+        return List<kotlin.String>(len) {
+            FfiConverterString.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<kotlin.String>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterString.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<kotlin.String>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterString.write(it, buf)
+        }
+    }
+}
     @Throws(FfiException::class) fun `downloadDebianTrixie`(`dataDir`: kotlin.String, `customUrl`: kotlin.String?, `callback`: ProgressCallback)
         = 
     uniffiRustCallWithError(FfiException) { _status ->
@@ -2134,6 +2179,15 @@ public object FfiConverterSequenceUInt: FfiConverterRustBuffer<List<kotlin.UInt>
 }
     )
     }
+    
+
+    @Throws(FfiException::class) fun `setDefaultShell`(`dataDir`: kotlin.String, `shell`: kotlin.String)
+        = 
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_mterm_ffi_fn_func_set_default_shell(
+        FfiConverterString.lower(`dataDir`),FfiConverterString.lower(`shell`),_status)
+}
+    
     
 
 

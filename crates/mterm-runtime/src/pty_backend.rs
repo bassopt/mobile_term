@@ -19,6 +19,7 @@ pub mod unix_pty {
         pub fn spawn_proot(
             proot_bin: &Path,
             rootfs: &Path,
+            login_shell: &str,
             cols: u16,
             rows: u16,
         ) -> Result<(Self, File, File)> {
@@ -70,7 +71,11 @@ pub mod unix_pty {
                 "CLICOLOR=1".into(),
                 "LANG=C.UTF-8".into(),
                 "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
-                "/bin/bash".into(),
+                if rootfs.join(login_shell.trim_start_matches('/')).exists() {
+                    login_shell.to_string()
+                } else {
+                    "/bin/bash".into()
+                },
                 "-l".into(),
             ];
             let c_args: Vec<CString> = args_vec

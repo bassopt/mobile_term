@@ -33,8 +33,8 @@ android {
         applicationId = "org.mobileterm.debian"
         minSdk = 35
         targetSdk = 37
-        versionCode = 5
-        versionName = "0.2.3"
+        versionCode = 8
+        versionName = "0.2.6"
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
         }

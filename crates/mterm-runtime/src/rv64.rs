@@ -188,6 +188,12 @@ pub struct Rv64Machine {
     next_fd: i32,
     exited: Option<i32>,
     output: Vec<u8>,
+    cols: u16,
+    rows: u16,
+    termios: [u8; 60],
+    stdin_rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
+    stdin_buf: Vec<u8>,
+    stdout_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
 }
 
 impl Rv64Machine {
@@ -196,6 +202,12 @@ impl Rv64Machine {
         fds.insert(0, GuestFd::Stdin);
         fds.insert(1, GuestFd::Stdout);
         fds.insert(2, GuestFd::Stderr);
+        let mut termios = [0u8; 60];
+        // Default cooked Linux termios: c_iflag=ICRNL|IXON, c_oflag=OPOST|ONLCR, c_cflag=CS8|CREAD, c_lflag=ISIG|ICANON|ECHO
+        termios[0..4].copy_from_slice(&(0x0500u32).to_le_bytes());
+        termios[4..8].copy_from_slice(&(0x0005u32).to_le_bytes());
+        termios[8..12].copy_from_slice(&(0x00bfu32).to_le_bytes());
+        termios[12..16].copy_from_slice(&(0x8a3bu32).to_le_bytes());
         Self {
             regs: [0; 32],
             fregs: [0; 32],
@@ -212,7 +224,26 @@ impl Rv64Machine {
             next_fd: 3,
             exited: None,
             output: Vec::new(),
+            cols: 80,
+            rows: 24,
+            termios,
+            stdin_rx: None,
+            stdin_buf: Vec::new(),
+            stdout_tx: None,
         }
+    }
+
+    pub fn set_tty(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        stdin_rx: std::sync::mpsc::Receiver<Vec<u8>>,
+        stdout_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    ) {
+        self.cols = cols.max(20);
+        self.rows = rows.max(5);
+        self.stdin_rx = Some(stdin_rx);
+        self.stdout_tx = Some(stdout_tx);
     }
 
     pub fn take_output(&mut self) -> Vec<u8> {
@@ -998,26 +1029,164 @@ impl Rv64Machine {
                     -34 // ERANGE
                 }
             }
-            // dup(oldfd) / dup3(oldfd, newfd, flags)
-            23 | 24 => -38,
+            // dup(oldfd)
+            23 => self.dup_fd(a0 as i32, None),
+            // dup3(oldfd, newfd, flags)
+            24 => self.dup_fd(a0 as i32, Some(a1 as i32)),
             // fcntl(fd, cmd, arg)
             25 => match a1 {
-                1 | 3 => 0, // F_GETFD / F_GETFL
-                2 | 4 => 0, // F_SETFD / F_SETFL
+                0 | 1030 => self.dup_fd(a0 as i32, None), // F_DUPFD / F_DUPFD_CLOEXEC
+                1 | 3 => 0,                               // F_GETFD / F_GETFL
+                2 | 4 => 0,                               // F_SETFD / F_SETFL
                 _ => 0,
             },
             // ioctl(fd, req, arg)
             29 => {
+                const TCGETS: u64 = 0x5401;
+                const TCSETS: u64 = 0x5402;
+                const TCSETSW: u64 = 0x5403;
+                const TCSETSF: u64 = 0x5404;
+                const TIOCGPGRP: u64 = 0x540f;
+                const TIOCSPGRP: u64 = 0x5410;
                 const TIOCGWINSZ: u64 = 0x5413;
-                if a1 == TIOCGWINSZ && a2 != 0 {
-                    // rows=24, cols=80, xpixel=0, ypixel=0
-                    self.mem.store_u16(a2, 24);
-                    self.mem.store_u16(a2 + 2, 80);
-                    self.mem.store_u16(a2 + 4, 0);
-                    self.mem.store_u16(a2 + 6, 0);
-                    0
-                } else {
+                const TIOCSWINSZ: u64 = 0x5414;
+                const FIONREAD: u64 = 0x541b;
+                let fd = a0 as i32;
+                let is_tty = matches!(
+                    self.fds.get(&fd),
+                    Some(GuestFd::Stdin | GuestFd::Stdout | GuestFd::Stderr)
+                );
+                if !is_tty {
                     -25 // ENOTTY
+                } else {
+                    match a1 {
+                        TCGETS => {
+                            if a2 != 0 {
+                                self.mem.write_bytes(a2, &self.termios);
+                            }
+                            0
+                        }
+                        TCSETS | TCSETSW | TCSETSF => {
+                            if a2 != 0 {
+                                let b = self.mem.read_bytes(a2, self.termios.len());
+                                self.termios.copy_from_slice(&b);
+                            }
+                            0
+                        }
+                        TIOCGWINSZ => {
+                            if a2 != 0 {
+                                self.mem.store_u16(a2, self.rows);
+                                self.mem.store_u16(a2 + 2, self.cols);
+                                self.mem.store_u16(a2 + 4, 0);
+                                self.mem.store_u16(a2 + 6, 0);
+                            }
+                            0
+                        }
+                        TIOCSWINSZ | TIOCSPGRP => 0,
+                        TIOCGPGRP => {
+                            if a2 != 0 {
+                                self.mem.store_u32(a2, 1000);
+                            }
+                            0
+                        }
+                        FIONREAD => {
+                            self.poll_stdin_nonblocking();
+                            if a2 != 0 {
+                                self.mem.store_u32(a2, self.stdin_buf.len() as u32);
+                            }
+                            0
+                        }
+                        _ => -25,
+                    }
+                }
+            }
+            // mkdirat(dirfd, pathname, mode)
+            34 => {
+                let path = self.read_cstring(a1);
+                let host = self.resolve_at(a0 as i32, &path);
+                match fs::create_dir(&host) {
+                    Ok(()) => 0,
+                    Err(e) => io_err_to_errno(&e),
+                }
+            }
+            // unlinkat(dirfd, pathname, flags)
+            35 => {
+                let path = self.read_cstring(a1);
+                let host = self.resolve_at(a0 as i32, &path);
+                let remove_dir = (a2 & 0x200) != 0; // AT_REMOVEDIR
+                let res = if remove_dir {
+                    fs::remove_dir(&host)
+                } else {
+                    fs::remove_file(&host)
+                };
+                match res {
+                    Ok(()) => 0,
+                    Err(e) => io_err_to_errno(&e),
+                }
+            }
+            // symlinkat(target, newdirfd, linkpath)
+            36 => {
+                let target = self.read_cstring(a0);
+                let linkpath = self.read_cstring(a2);
+                let host = self.resolve_at(a1 as i32, &linkpath);
+                match std::os::unix::fs::symlink(&target, &host) {
+                    Ok(()) => 0,
+                    Err(e) => io_err_to_errno(&e),
+                }
+            }
+            // linkat(olddirfd, oldpath, newdirfd, newpath, flags)
+            37 => {
+                let oldp = self.read_cstring(a1);
+                let newp = self.read_cstring(a3);
+                let old_host = self.resolve_at(a0 as i32, &oldp);
+                let new_host = self.resolve_at(a2 as i32, &newp);
+                match fs::hard_link(&old_host, &new_host) {
+                    Ok(()) => 0,
+                    Err(e) => io_err_to_errno(&e),
+                }
+            }
+            // renameat(olddirfd, oldpath, newdirfd, newpath) / renameat2
+            38 | 276 => {
+                let oldp = self.read_cstring(a1);
+                let newp = self.read_cstring(a3);
+                let old_host = self.resolve_at(a0 as i32, &oldp);
+                let new_host = self.resolve_at(a2 as i32, &newp);
+                match fs::rename(&old_host, &new_host) {
+                    Ok(()) => 0,
+                    Err(e) => io_err_to_errno(&e),
+                }
+            }
+            // statfs / fstatfs
+            43 | 44 => {
+                let mut buf = [0u8; 120];
+                buf[0..8].copy_from_slice(&0xef53u64.to_le_bytes()); // EXT4_SUPER_MAGIC
+                buf[8..16].copy_from_slice(&4096u64.to_le_bytes()); // f_bsize
+                buf[16..24].copy_from_slice(&(16u64 * 1024 * 1024).to_le_bytes()); // f_blocks
+                buf[24..32].copy_from_slice(&(8u64 * 1024 * 1024).to_le_bytes()); // f_bfree
+                buf[32..40].copy_from_slice(&(8u64 * 1024 * 1024).to_le_bytes()); // f_bavail
+                buf[64..72].copy_from_slice(&255u64.to_le_bytes()); // f_namelen
+                buf[72..80].copy_from_slice(&4096u64.to_le_bytes()); // f_frsize
+                self.mem.write_bytes(a1, &buf);
+                0
+            }
+            // truncate(path, length)
+            45 => {
+                let path = self.read_cstring(a0);
+                let host = self.resolve_guest_path(&path);
+                match OpenOptions::new().write(true).open(&host).and_then(|f| f.set_len(a1)) {
+                    Ok(()) => 0,
+                    Err(e) => io_err_to_errno(&e),
+                }
+            }
+            // ftruncate(fd, length)
+            46 => {
+                if let Some(GuestFd::File { file, .. }) = self.fds.get_mut(&(a0 as i32)) {
+                    match file.set_len(a1) {
+                        Ok(()) => 0,
+                        Err(e) => io_err_to_errno(&e),
+                    }
+                } else {
+                    -9
                 }
             }
             // faccessat(dirfd, pathname, mode, flags)
@@ -1041,6 +1210,21 @@ impl Rv64Machine {
                     -2
                 }
             }
+            // fchdir(fd)
+            50 => {
+                if let Some(GuestFd::Dir { guest_path, .. }) = self.fds.get(&(a0 as i32)) {
+                    self.cwd = if guest_path.starts_with('/') {
+                        PathBuf::from(guest_path)
+                    } else {
+                        self.cwd.join(guest_path)
+                    };
+                    0
+                } else {
+                    -9
+                }
+            }
+            // fchmod / fchmodat / fchownat / fchown
+            52 | 53 | 54 | 55 => 0,
             // openat(dirfd, pathname, flags, mode)
             56 => {
                 let path_str = self.read_cstring(a1);
@@ -1082,23 +1266,24 @@ impl Rv64Machine {
                         let read = acc != 1;
                         let write = acc != 0;
                         let create = (flags & 0o100) != 0;
+                        let excl = (flags & 0o200) != 0;
                         let trunc = (flags & 0o1000) != 0;
                         let append = (flags & 0o2000) != 0;
-                        match OpenOptions::new()
-                            .read(read)
-                            .write(write)
-                            .create(create)
-                            .truncate(trunc)
-                            .append(append)
-                            .open(&host_path)
-                        {
+                        let mut opts = OpenOptions::new();
+                        opts.read(read).write(write).truncate(trunc).append(append);
+                        if create && excl {
+                            opts.create_new(true);
+                        } else if create {
+                            opts.create(true);
+                        }
+                        match opts.open(&host_path) {
                             Ok(file) => {
                                 let fd = self.next_fd;
                                 self.next_fd += 1;
                                 self.fds.insert(fd, GuestFd::File { file, path: host_path });
                                 fd as i64
                             }
-                            Err(_) => -2, // ENOENT
+                            Err(e) => io_err_to_errno(&e),
                         }
                     }
                 }
@@ -1156,41 +1341,61 @@ impl Rv64Machine {
             // read(fd, buf, count)
             63 => {
                 let n = (a2 as usize).min(262144);
-                match self.fds.get_mut(&(a0 as i32)) {
-                    Some(GuestFd::DevNull | GuestFd::Stdin) => 0,
-                    Some(GuestFd::DevZero) => {
-                        self.mem.zero_range(a1, n);
-                        n as i64
-                    }
-                    Some(GuestFd::DevRandom) => {
-                        let mut tmp = vec![0u8; n];
-                        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut tmp);
-                        self.mem.write_bytes(a1, &tmp);
-                        n as i64
-                    }
-                    Some(GuestFd::File { file, .. }) => {
-                        let mut tmp = vec![0u8; n];
-                        match file.read(&mut tmp) {
-                            Ok(got) => {
-                                self.mem.write_bytes(a1, &tmp[..got]);
-                                got as i64
+                let fd = a0 as i32;
+                if matches!(self.fds.get(&fd), Some(GuestFd::Stdin)) {
+                    if self.stdin_buf.is_empty() {
+                        if let Some(ref rx) = self.stdin_rx {
+                            match rx.recv() {
+                                Ok(chunk) => self.stdin_buf.extend_from_slice(&chunk),
+                                Err(_) => return { self.regs[10] = 0; Ok(()) },
                             }
-                            Err(_) => -5,
+                        } else {
+                            return { self.regs[10] = 0; Ok(()) };
                         }
                     }
-                    _ => -9,
+                    let take = n.min(self.stdin_buf.len());
+                    let data: Vec<u8> = self.stdin_buf.drain(..take).collect();
+                    self.mem.write_bytes(a1, &data);
+                    take as i64
+                } else {
+                    match self.fds.get_mut(&fd) {
+                        Some(GuestFd::DevNull) => 0,
+                        Some(GuestFd::DevZero) => {
+                            self.mem.zero_range(a1, n);
+                            n as i64
+                        }
+                        Some(GuestFd::DevRandom) => {
+                            let mut tmp = vec![0u8; n];
+                            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut tmp);
+                            self.mem.write_bytes(a1, &tmp);
+                            n as i64
+                        }
+                        Some(GuestFd::File { file, .. }) => {
+                            let mut tmp = vec![0u8; n];
+                            match file.read(&mut tmp) {
+                                Ok(got) => {
+                                    self.mem.write_bytes(a1, &tmp[..got]);
+                                    got as i64
+                                }
+                                Err(_) => -5,
+                            }
+                        }
+                        _ => -9,
+                    }
                 }
             }
             // write(fd, buf, count)
             64 => {
                 let bytes = self.mem.read_bytes(a1, (a2 as usize).min(262144));
-                match self.fds.get_mut(&(a0 as i32)) {
+                let fd = a0 as i32;
+                match self.fds.get_mut(&fd) {
                     Some(GuestFd::DevNull | GuestFd::DevZero | GuestFd::DevRandom) => {
                         bytes.len() as i64
                     }
                     Some(GuestFd::Stdout | GuestFd::Stderr) => {
-                        self.output.extend_from_slice(&bytes);
-                        bytes.len() as i64
+                        let len = bytes.len() as i64;
+                        self.emit_tty_output(&bytes);
+                        len
                     }
                     Some(GuestFd::File { file, .. }) => file.write(&bytes).map(|n| n as i64).unwrap_or(-5),
                     _ => -9,
@@ -1199,17 +1404,18 @@ impl Rv64Machine {
             // writev(fd, iov, iovcnt)
             66 => {
                 let mut total = 0i64;
+                let fd = a0 as i32;
                 for i in 0..a2.min(64) {
                     let base = self.mem.load_u64(a1 + i * 16);
                     let len = self.mem.load_u64(a1 + i * 16 + 8) as usize;
                     let bytes = self.mem.read_bytes(base, len.min(262144));
-                    match self.fds.get_mut(&(a0 as i32)) {
+                    match self.fds.get_mut(&fd) {
                         Some(GuestFd::DevNull | GuestFd::DevZero | GuestFd::DevRandom) => {
                             total += bytes.len() as i64;
                         }
                         Some(GuestFd::Stdout | GuestFd::Stderr) => {
-                            self.output.extend_from_slice(&bytes);
                             total += bytes.len() as i64;
+                            self.emit_tty_output(&bytes);
                         }
                         Some(GuestFd::File { file, .. }) => {
                             total += file.write(&bytes).map(|n| n as i64).unwrap_or(0);
@@ -1237,6 +1443,68 @@ impl Rv64Machine {
                     -9
                 }
             }
+            // pwrite64(fd, buf, count, offset)
+            68 => {
+                let bytes = self.mem.read_bytes(a1, (a2 as usize).min(262144));
+                if let Some(GuestFd::File { file, .. }) = self.fds.get_mut(&(a0 as i32)) {
+                    let saved = file.stream_position().unwrap_or(0);
+                    let res = file.seek(SeekFrom::Start(a3)).and_then(|_| file.write(&bytes));
+                    let _ = file.seek(SeekFrom::Start(saved));
+                    match res {
+                        Ok(n) => n as i64,
+                        Err(_) => -5,
+                    }
+                } else {
+                    -9
+                }
+            }
+            // ppoll(fds, nfds, tmo_p, sigmask, sigsetsize)
+            73 => {
+                let nfds = a1.min(64) as usize;
+                let mut ready = 0i64;
+                self.poll_stdin_nonblocking();
+                if self.stdin_buf.is_empty() && nfds > 0 {
+                    // Check if fd 0 is being polled for POLLIN
+                    let wants_stdin = (0..nfds).any(|i| {
+                        let pfd = a0 + (i * 8) as u64;
+                        self.mem.load_u32(pfd) as i32 == 0 && (self.mem.load_u16(pfd + 4) & 1) != 0
+                    });
+                    if wants_stdin {
+                        if let Some(ref rx) = self.stdin_rx {
+                            if a2 == 0 {
+                                if let Ok(chunk) = rx.recv() {
+                                    self.stdin_buf.extend_from_slice(&chunk);
+                                }
+                            } else {
+                                let secs = self.mem.load_u64(a2);
+                                let nanos = self.mem.load_u64(a2 + 8).min(999_999_999);
+                                let dur = std::time::Duration::new(secs.min(5), nanos as u32);
+                                if let Ok(chunk) = rx.recv_timeout(dur) {
+                                    self.stdin_buf.extend_from_slice(&chunk);
+                                }
+                            }
+                        }
+                    }
+                }
+                for i in 0..nfds {
+                    let pfd = a0 + (i * 8) as u64;
+                    let fd = self.mem.load_u32(pfd) as i32;
+                    let events = self.mem.load_u16(pfd + 4);
+                    let mut revents = 0u16;
+                    if fd == 0 && (events & 1) != 0 && !self.stdin_buf.is_empty() {
+                        revents |= 1;
+                    } else if fd > 0 && (events & 4) != 0 {
+                        revents |= 4; // POLLOUT
+                    }
+                    self.mem.store_u16(pfd + 6, revents);
+                    if revents != 0 {
+                        ready += 1;
+                    }
+                }
+                ready
+            }
+            // fsync / fdatasync / utimensat
+            82 | 83 | 88 => 0,
             // readlinkat(dirfd, pathname, buf, bufsiz)
             78 => {
                 let path = self.read_cstring(a1);
@@ -1262,6 +1530,7 @@ impl Rv64Machine {
             // newfstatat(dirfd, pathname, statbuf, flags)
             79 => {
                 let path = self.read_cstring(a1);
+                let nofollow = (a3 & 0x100) != 0; // AT_SYMLINK_NOFOLLOW
                 if is_virtual_dev(&path) {
                     let mut buf = [0u8; 128];
                     buf[16..20].copy_from_slice(&(0o020666u32).to_le_bytes()); // S_IFCHR | 0666
@@ -1273,7 +1542,10 @@ impl Rv64Machine {
                     } else {
                         Some(self.resolve_at(a0 as i32, &path))
                     };
-                    match host.and_then(|p| fs::metadata(p).ok()) {
+                    let meta = host.and_then(|p| {
+                        if nofollow { fs::symlink_metadata(p).ok() } else { fs::metadata(p).ok() }
+                    });
+                    match meta {
                         Some(meta) => {
                             self.write_linux_stat(a2, &meta);
                             0
@@ -1331,8 +1603,17 @@ impl Rv64Machine {
                 self.mem.store_u64(a1 + 8, now.subsec_nanos() as u64);
                 0
             }
-            // rt_sigaction / rt_sigprocmask / prctl / madvise / munmap / mprotect
-            134 | 135 | 167 | 215 | 226 | 233 => 0,
+            // rt_sigaction / rt_sigprocmask / prctl / madvise / munmap / mprotect / kill / tgkill / umask
+            129 | 131 | 134 | 135 | 166 | 167 | 215 | 226 | 233 => 0,
+            // sched_getaffinity
+            123 => {
+                if a2 != 0 && a1 >= 8 {
+                    self.mem.store_u64(a2, 1);
+                }
+                8
+            }
+            // getpgid / getsid / setsid
+            155 | 156 | 157 => 1000,
             // uname(buf)
             160 => {
                 let fields = [
@@ -1464,6 +1745,73 @@ impl Rv64Machine {
         Ok(())
     }
 
+    fn poll_stdin_nonblocking(&mut self) {
+        if let Some(ref rx) = self.stdin_rx {
+            while let Ok(chunk) = rx.try_recv() {
+                self.stdin_buf.extend_from_slice(&chunk);
+            }
+        }
+    }
+
+    fn emit_tty_output(&mut self, bytes: &[u8]) {
+        if let Some(ref tx) = self.stdout_tx {
+            let oflag = u32::from_le_bytes([
+                self.termios[4],
+                self.termios[5],
+                self.termios[6],
+                self.termios[7],
+            ]);
+            let onlcr = (oflag & 0x05) == 0x05; // OPOST | ONLCR
+            if onlcr {
+                let mut out = Vec::with_capacity(bytes.len() + 16);
+                let mut prev_cr = false;
+                for &b in bytes {
+                    if b == b'\n' && !prev_cr {
+                        out.push(b'\r');
+                    }
+                    out.push(b);
+                    prev_cr = b == b'\r';
+                }
+                let _ = tx.send(out);
+            } else {
+                let _ = tx.send(bytes.to_vec());
+            }
+        } else {
+            self.output.extend_from_slice(bytes);
+        }
+    }
+
+    fn dup_fd(&mut self, oldfd: i32, newfd: Option<i32>) -> i64 {
+        let cloned = match self.fds.get(&oldfd) {
+            Some(GuestFd::Stdin) => GuestFd::Stdin,
+            Some(GuestFd::Stdout) => GuestFd::Stdout,
+            Some(GuestFd::Stderr) => GuestFd::Stderr,
+            Some(GuestFd::DevNull) => GuestFd::DevNull,
+            Some(GuestFd::DevZero) => GuestFd::DevZero,
+            Some(GuestFd::DevRandom) => GuestFd::DevRandom,
+            Some(GuestFd::File { file, path }) => match file.try_clone() {
+                Ok(f) => GuestFd::File { file: f, path: path.clone() },
+                Err(_) => return -9,
+            },
+            Some(GuestFd::Dir { entries, offset, guest_path }) => GuestFd::Dir {
+                entries: entries.clone(),
+                offset: *offset,
+                guest_path: guest_path.clone(),
+            },
+            None => return -9,
+        };
+        let target = match newfd {
+            Some(n) => n,
+            None => {
+                let n = self.next_fd;
+                self.next_fd += 1;
+                n
+            }
+        };
+        self.fds.insert(target, cloned);
+        target as i64
+    }
+
     fn write_linux_stat(&mut self, addr: u64, meta: &fs::Metadata) {
         // asm-generic/stat.h struct stat (128 bytes on riscv64)
         let mut buf = [0u8; 128];
@@ -1533,6 +1881,19 @@ impl Rv64Machine {
             addr += 1;
         }
         String::from_utf8_lossy(&out).into_owned()
+    }
+}
+
+fn io_err_to_errno(e: &std::io::Error) -> i64 {
+    use std::io::ErrorKind;
+    match e.kind() {
+        ErrorKind::NotFound => -2,          // ENOENT
+        ErrorKind::PermissionDenied => -13, // EACCES
+        ErrorKind::AlreadyExists => -17,    // EEXIST
+        ErrorKind::NotADirectory => -20,    // ENOTDIR
+        ErrorKind::IsADirectory => -21,     // EISDIR
+        ErrorKind::InvalidInput => -22,     // EINVAL
+        _ => -5,                            // EIO
     }
 }
 
@@ -1858,6 +2219,25 @@ fn fclass_f64(v: f64) -> u64 {
     } else {
         1 << 6
     }
+}
+
+/// Run an ELF64 RISC-V binary interactively with live TTY stdin/stdout streaming.
+pub fn run_rv64_interactive(
+    rootfs: &Path,
+    cwd: &Path,
+    binary: &Path,
+    argv: &[&str],
+    envp: &[&str],
+    cols: u16,
+    rows: u16,
+    stdin_rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    stdout_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+) -> Result<ExecResult> {
+    let bytes = fs::read(binary)?;
+    let mut vm = Rv64Machine::new(rootfs, cwd);
+    vm.set_tty(cols, rows, stdin_rx, stdout_tx);
+    vm.load_elf(&bytes, argv, envp)?;
+    vm.run(u64::MAX)
 }
 
 /// Convenience helper: execute an ELF64 RISC-V file inside the Debian Trixie rootfs.

@@ -24,6 +24,7 @@ import uniffi.mterm_ffi.TerminalSession
 import uniffi.mterm_ffi.downloadDebianTrixie
 import uniffi.mterm_ffi.resetDebianTrixie
 import uniffi.mterm_ffi.rootfsInfo
+import uniffi.mterm_ffi.setDefaultShell
 
 private const val RESIZE_DELAY_MS = 180L
 
@@ -283,6 +284,11 @@ class SessionStore(context: Context) {
     }
 
     fun refreshRootfs() {
+        _rootfs.value = rootfsInfo(dataDir)
+    }
+
+    fun updateDefaultShell(shell: String) {
+        runCatching { setDefaultShell(dataDir, shell) }
         _rootfs.value = rootfsInfo(dataDir)
     }
 

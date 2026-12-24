@@ -237,6 +237,11 @@ final class SessionStore: ObservableObject {
         rootfs = rootfsInfo(dataDir: dataDir)
     }
 
+    func updateDefaultShell(_ shell: String) {
+        try? setDefaultShell(dataDir: dataDir, shell: shell)
+        refreshRootfs()
+    }
+
     func downloadRootfs(customURL: String?) {
         guard !downloading else { return }
         downloading = true

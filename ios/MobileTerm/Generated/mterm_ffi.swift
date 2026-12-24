@@ -759,16 +759,20 @@ public struct RootfsInfo {
     public var osRelease: String
     public var diskMb: Double
     public var defaultUrl: String
+    public var defaultShell: String
+    public var availableShells: [String]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(installed: Bool, hasNativeBinaries: Bool, arch: String, osRelease: String, diskMb: Double, defaultUrl: String) {
+    public init(installed: Bool, hasNativeBinaries: Bool, arch: String, osRelease: String, diskMb: Double, defaultUrl: String, defaultShell: String, availableShells: [String]) {
         self.installed = installed
         self.hasNativeBinaries = hasNativeBinaries
         self.arch = arch
         self.osRelease = osRelease
         self.diskMb = diskMb
         self.defaultUrl = defaultUrl
+        self.defaultShell = defaultShell
+        self.availableShells = availableShells
     }
 }
 
@@ -794,6 +798,12 @@ extension RootfsInfo: Equatable, Hashable {
         if lhs.defaultUrl != rhs.defaultUrl {
             return false
         }
+        if lhs.defaultShell != rhs.defaultShell {
+            return false
+        }
+        if lhs.availableShells != rhs.availableShells {
+            return false
+        }
         return true
     }
 
@@ -804,6 +814,8 @@ extension RootfsInfo: Equatable, Hashable {
         hasher.combine(osRelease)
         hasher.combine(diskMb)
         hasher.combine(defaultUrl)
+        hasher.combine(defaultShell)
+        hasher.combine(availableShells)
     }
 }
 
@@ -820,7 +832,9 @@ public struct FfiConverterTypeRootfsInfo: FfiConverterRustBuffer {
                 arch: FfiConverterString.read(from: &buf), 
                 osRelease: FfiConverterString.read(from: &buf), 
                 diskMb: FfiConverterDouble.read(from: &buf), 
-                defaultUrl: FfiConverterString.read(from: &buf)
+                defaultUrl: FfiConverterString.read(from: &buf), 
+                defaultShell: FfiConverterString.read(from: &buf), 
+                availableShells: FfiConverterSequenceString.read(from: &buf)
         )
     }
 
@@ -831,6 +845,8 @@ public struct FfiConverterTypeRootfsInfo: FfiConverterRustBuffer {
         FfiConverterString.write(value.osRelease, into: &buf)
         FfiConverterDouble.write(value.diskMb, into: &buf)
         FfiConverterString.write(value.defaultUrl, into: &buf)
+        FfiConverterString.write(value.defaultShell, into: &buf)
+        FfiConverterSequenceString.write(value.availableShells, into: &buf)
     }
 }
 
@@ -1274,6 +1290,31 @@ fileprivate struct FfiConverterSequenceUInt32: FfiConverterRustBuffer {
         return seq
     }
 }
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
+    typealias SwiftType = [String]
+
+    public static func write(_ value: [String], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterString.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [String] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [String]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterString.read(from: &buf))
+        }
+        return seq
+    }
+}
 public func downloadDebianTrixie(dataDir: String, customUrl: String?, callback: ProgressCallback)throws  {try rustCallWithError(FfiConverterTypeFfiError.lift) {
     uniffi_mterm_ffi_fn_func_download_debian_trixie(
         FfiConverterString.lower(dataDir),
@@ -1294,6 +1335,13 @@ public func rootfsInfo(dataDir: String) -> RootfsInfo {
         FfiConverterString.lower(dataDir),$0
     )
 })
+}
+public func setDefaultShell(dataDir: String, shell: String)throws  {try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_mterm_ffi_fn_func_set_default_shell(
+        FfiConverterString.lower(dataDir),
+        FfiConverterString.lower(shell),$0
+    )
+}
 }
 
 private enum InitializationResult {
@@ -1318,6 +1366,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_mterm_ffi_checksum_func_rootfs_info() != 34662) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mterm_ffi_checksum_func_set_default_shell() != 28271) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_mterm_ffi_checksum_method_terminalsession_disconnect() != 36180) {

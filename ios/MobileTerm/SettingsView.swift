@@ -44,6 +44,17 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    Picker(
+                        "Default shell",
+                        selection: Binding(
+                            get: { store.rootfs.defaultShell },
+                            set: { store.updateDefaultShell($0) }
+                        )
+                    ) {
+                        ForEach(store.rootfs.availableShells, id: \.self) { shell in
+                            Text(shell).tag(shell)
+                        }
+                    }
                     Stepper("Text size: \(Int(textSize)) pt", value: $textSize, in: 10...32)
                         .onChange(of: textSize) { _, newSize in
                             store.activeSession?.setFontSize(points: newSize)

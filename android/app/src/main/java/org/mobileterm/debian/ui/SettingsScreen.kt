@@ -1,6 +1,7 @@
 package org.mobileterm.debian.ui
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -10,6 +11,8 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -83,6 +86,36 @@ fun SettingsScreen(store: SessionStore, onBack: () -> Unit) {
 
         HorizontalDivider()
         Text("Terminal & Battery", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
+        var shellMenuOpen by remember { mutableStateOf(false) }
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("Default shell")
+                Text(
+                    "Applies to new shells (or run chsh -s <shell>)",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            Box {
+                OutlinedButton(onClick = { shellMenuOpen = true }) {
+                    Text(rootfs.defaultShell)
+                }
+                DropdownMenu(expanded = shellMenuOpen, onDismissRequest = { shellMenuOpen = false }) {
+                    for (shell in rootfs.availableShells) {
+                        DropdownMenuItem(
+                            text = { Text(shell) },
+                            onClick = {
+                                store.updateDefaultShell(shell)
+                                shellMenuOpen = false
+                            },
+                        )
+                    }
+                }
+            }
+        }
         Text("Text size: $textSize pt")
         Slider(
             value = textSize.toFloat(),
