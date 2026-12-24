@@ -4,11 +4,12 @@
 //! Targets Debian 13 (Trixie) `riscv64` (`lp64d` ABI) with zero C/GPL dependencies or JIT.
 
 use anyhow::{bail, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
 const ELFCLASS64: u8 = 2;
@@ -41,6 +42,8 @@ enum GuestFd {
     DevNull,
     DevZero,
     DevRandom,
+    PipeRead(Arc<Mutex<VecDeque<u8>>>),
+    PipeWrite(Arc<Mutex<VecDeque<u8>>>),
     File { file: File, path: PathBuf },
     Dir { entries: Vec<(String, u8, u64)>, offset: usize, guest_path: String },
 }
@@ -1300,6 +1303,19 @@ impl Rv64Machine {
                 self.fds.remove(&(a0 as i32));
                 0
             }
+            // pipe2(pipefd, flags)
+            59 => {
+                let buf = Arc::new(Mutex::new(VecDeque::new()));
+                let rfd = self.next_fd;
+                self.next_fd += 1;
+                let wfd = self.next_fd;
+                self.next_fd += 1;
+                self.fds.insert(rfd, GuestFd::PipeRead(buf.clone()));
+                self.fds.insert(wfd, GuestFd::PipeWrite(buf));
+                self.mem.store_u32(a0, rfd as u32);
+                self.mem.store_u32(a0 + 4, wfd as u32);
+                0
+            }
             // getdents64(fd, dirp, count)
             61 => {
                 let mut written = 0usize;
@@ -1377,6 +1393,18 @@ impl Rv64Machine {
                             self.mem.write_bytes(a1, &tmp);
                             n as i64
                         }
+                        Some(GuestFd::PipeRead(q)) => {
+                            let mut guard = q.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.is_empty() {
+                                -11 // EAGAIN
+                            } else {
+                                let take = n.min(guard.len());
+                                let data: Vec<u8> = guard.drain(..take).collect();
+                                drop(guard);
+                                self.mem.write_bytes(a1, &data);
+                                take as i64
+                            }
+                        }
                         Some(GuestFd::File { file, .. }) => {
                             let mut tmp = vec![0u8; n];
                             match file.read(&mut tmp) {
@@ -1403,6 +1431,12 @@ impl Rv64Machine {
                         let len = bytes.len() as i64;
                         self.emit_tty_output(&bytes);
                         len
+                    }
+                    Some(GuestFd::PipeWrite(q)) => {
+                        if let Ok(mut guard) = q.lock() {
+                            guard.extend(&bytes);
+                        }
+                        bytes.len() as i64
                     }
                     Some(GuestFd::File { file, .. }) => file.write(&bytes).map(|n| n as i64).unwrap_or(-5),
                     _ => -9,
@@ -1500,6 +1534,10 @@ impl Rv64Machine {
                     let mut revents = 0u16;
                     if fd == 0 && (events & 1) != 0 && !self.stdin_buf.is_empty() {
                         revents |= 1;
+                    } else if let Some(GuestFd::PipeRead(q)) = self.fds.get(&fd) {
+                        if (events & 1) != 0 && !q.lock().map(|g| g.is_empty()).unwrap_or(true) {
+                            revents |= 1;
+                        }
                     } else if fd > 0 && (events & 4) != 0 {
                         revents |= 4; // POLLOUT
                     }
@@ -1796,6 +1834,8 @@ impl Rv64Machine {
             Some(GuestFd::DevNull) => GuestFd::DevNull,
             Some(GuestFd::DevZero) => GuestFd::DevZero,
             Some(GuestFd::DevRandom) => GuestFd::DevRandom,
+            Some(GuestFd::PipeRead(q)) => GuestFd::PipeRead(q.clone()),
+            Some(GuestFd::PipeWrite(q)) => GuestFd::PipeWrite(q.clone()),
             Some(GuestFd::File { file, path }) => match file.try_clone() {
                 Ok(f) => GuestFd::File { file: f, path: path.clone() },
                 Err(_) => return -9,

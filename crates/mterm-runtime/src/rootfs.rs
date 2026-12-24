@@ -271,26 +271,7 @@ impl RootfsManager {
                 let _ = fs::set_permissions(&script, perms);
             }
         }
-        self.write_if_missing(
-            "root/.bashrc",
-            "export TERM=xterm-256color\n\
-             export COLORTERM=truecolor\n\
-             export LANG=C.UTF-8\n\
-             export CLICOLOR=1\n\
-             export GCC_COLORS='error=01;31:warning=01;35:note=01;36:caret=01;32:locus=01:quote=01'\n\
-             if command -v dircolors >/dev/null 2>&1; then\n\
-                 eval \"$(dircolors -b)\"\n\
-             fi\n\
-             export PS1='\\[\\e[1;32m\\]\\u@\\h\\[\\e[0m\\]:\\[\\e[1;34m\\]\\w\\[\\e[0m\\]\\$ '\n\
-             alias ls='ls --color=auto'\n\
-             alias ll='ls -alF --color=auto'\n\
-             alias la='ls -A --color=auto'\n\
-             alias grep='grep --color=auto'\n\
-             alias fgrep='fgrep --color=auto'\n\
-             alias egrep='egrep --color=auto'\n\
-             alias diff='diff --color=auto'\n\
-             alias ip='ip -color=auto'\n",
-        )?;
+        self.ensure_color_rc_files()?;
         self.write_if_missing(
             "root/.profile",
             "if [ -n \"$BASH_VERSION\" ] && [ -f \"$HOME/.bashrc\" ]; then\n\
@@ -327,6 +308,44 @@ impl RootfsManager {
         self.write_bytes_if_missing("lib/terminfo/x/xterm", TERMINFO_XTERM)?;
         self.write_bytes_if_missing("lib/terminfo/s/screen-256color", TERMINFO_SCREEN_256COLOR)?;
         self.write_bytes_if_missing("lib/terminfo/d/dumb", TERMINFO_DUMB)?;
+        Ok(())
+    }
+
+    fn ensure_color_rc_files(&self) -> Result<()> {
+        let bash_block = "\n# MobileTerm colors\n\
+                          export TERM=xterm-256color\n\
+                          export COLORTERM=truecolor\n\
+                          export LANG=C.UTF-8\n\
+                          export CLICOLOR=1\n\
+                          export GCC_COLORS='error=01;31:warning=01;35:note=01;36:caret=01;32:locus=01:quote=01'\n\
+                          if command -v dircolors >/dev/null 2>&1; then\n\
+                              eval \"$(dircolors -b)\"\n\
+                          fi\n\
+                          export PS1='\\[\\e[1;32m\\]\\u@\\h\\[\\e[0m\\]:\\[\\e[1;34m\\]\\w\\[\\e[0m\\]\\$ '\n\
+                          alias ls='ls --color=auto'\n\
+                          alias ll='ls -alF --color=auto'\n\
+                          alias la='ls -A --color=auto'\n\
+                          alias grep='grep --color=auto'\n\
+                          alias fgrep='fgrep --color=auto'\n\
+                          alias egrep='egrep --color=auto'\n\
+                          alias diff='diff --color=auto'\n\
+                          alias ip='ip -color=auto'\n";
+        let bashrc = self.root.join("root/.bashrc");
+        match fs::read_to_string(&bashrc) {
+            Ok(existing) => {
+                let has_color_ps1 = existing.contains("MobileTerm colors")
+                    || existing.contains("\\e[")
+                    || existing.contains("\\033[");
+                if !has_color_ps1 {
+                    let mut updated = existing;
+                    updated.push_str(bash_block);
+                    fs::write(&bashrc, updated)?;
+                }
+            }
+            Err(_) => {
+                fs::write(&bashrc, bash_block.trim_start())?;
+            }
+        }
         Ok(())
     }
 

@@ -825,10 +825,23 @@ impl BuiltinShell {
                 }
                 (err, code, None)
             }
+            "rmdir" => {
+                let mut err = String::new();
+                let mut code = 0;
+                for arg in args.iter().filter(|a| !a.starts_with('-')) {
+                    let host = self.guest_to_host(&self.resolve_guest(arg));
+                    if let Err(e) = fs::remove_dir(&host) {
+                        err.push_str(&format!("rmdir: failed to remove '{arg}': {e}\n"));
+                        code = 1;
+                    }
+                }
+                (err, code, None)
+            }
             "rm" => {
                 let recursive = args
                     .iter()
                     .any(|a| a.starts_with('-') && (a.contains('r') || a.contains('R')));
+                let empty_dir = args.iter().any(|a| a.starts_with('-') && a.contains('d'));
                 let force = args.iter().any(|a| a.starts_with('-') && a.contains('f'));
                 let mut err = String::new();
                 let mut code = 0;
@@ -836,6 +849,8 @@ impl BuiltinShell {
                     let host = self.guest_to_host(&self.resolve_guest(arg));
                     let res = if recursive && host.is_dir() {
                         fs::remove_dir_all(&host)
+                    } else if empty_dir && host.is_dir() {
+                        fs::remove_dir(&host)
                     } else {
                         fs::remove_file(&host)
                     };
