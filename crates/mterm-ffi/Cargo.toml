@@ -1,0 +1,20 @@
+[package]
+name = "mterm-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib", "lib"]
+name = "mterm_ffi"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "uniffi-bindgen.rs"
+
+[dependencies]
+mterm-runtime = { path = "../mterm-runtime" }
+mterm-terminal = { path = "../mterm-terminal" }
+thiserror.workspace = true
+tokio.workspace = true
+uniffi = { workspace = true, features = ["cli"] }

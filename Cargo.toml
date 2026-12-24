@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mterm-terminal",
+    "crates/mterm-runtime",
+    "crates/mterm-ffi",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1"
+base64 = "0.22"
+flate2 = "1"
+fontdue = "0.9.5"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+libc = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tar = "0.4"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+ttf-parser = "0.25"
+unicode-normalization = "0.1"
+uniffi = "0.28"
+vt100 = "0.18"
+xz2 = "0.1"
+
+# Glyph rasterization and image decoding are too slow without optimization in debug builds.
+[profile.dev.package.fontdue]
+opt-level = 3
+[profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.png]
+opt-level = 3

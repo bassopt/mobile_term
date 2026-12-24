@@ -1,0 +1,11 @@
+/target
+/ios/MobileTerm.xcodeproj
+/ios/MobileTermFFI.xcframework
+/ios/build
+/android/.gradle
+/android/app/build
+/android/local.properties
+*.keystore
+*.jks
+signing.properties
+.DS_Store

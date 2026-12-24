@@ -1,0 +1,14 @@
+[package]
+name = "mterm-terminal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+fontdue.workspace = true
+image.workspace = true
+tracing.workspace = true
+ttf-parser.workspace = true
+unicode-normalization.workspace = true
+vt100.workspace = true
