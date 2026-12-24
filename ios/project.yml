@@ -15,8 +15,8 @@ targets:
       path: MobileTerm/Info.plist
       properties:
         CFBundleDisplayName: MobileTerm
-        CFBundleShortVersionString: "0.2.6"
-        CFBundleVersion: "8"
+        CFBundleShortVersionString: "0.2.7"
+        CFBundleVersion: "9"
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]

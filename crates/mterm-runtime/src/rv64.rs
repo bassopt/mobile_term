@@ -190,7 +190,7 @@ pub struct Rv64Machine {
     output: Vec<u8>,
     cols: u16,
     rows: u16,
-    termios: [u8; 60],
+    termios: [u8; 36], // asm-generic/termbits.h kernel struct termios = 36 bytes on riscv64
     stdin_rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
     stdin_buf: Vec<u8>,
     stdout_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
@@ -202,12 +202,19 @@ impl Rv64Machine {
         fds.insert(0, GuestFd::Stdin);
         fds.insert(1, GuestFd::Stdout);
         fds.insert(2, GuestFd::Stderr);
-        let mut termios = [0u8; 60];
+        let mut termios = [0u8; 36];
         // Default cooked Linux termios: c_iflag=ICRNL|IXON, c_oflag=OPOST|ONLCR, c_cflag=CS8|CREAD, c_lflag=ISIG|ICANON|ECHO
         termios[0..4].copy_from_slice(&(0x0500u32).to_le_bytes());
         termios[4..8].copy_from_slice(&(0x0005u32).to_le_bytes());
         termios[8..12].copy_from_slice(&(0x00bfu32).to_le_bytes());
         termios[12..16].copy_from_slice(&(0x8a3bu32).to_le_bytes());
+        // Standard c_cc control characters (VINTR=^C, VQUIT=^\, VERASE=0x7f, VKILL=^U, VEOF=^D, VMIN=1)
+        termios[17 + 0] = 0x03; // VINTR
+        termios[17 + 1] = 0x1c; // VQUIT
+        termios[17 + 2] = 0x7f; // VERASE
+        termios[17 + 3] = 0x15; // VKILL
+        termios[17 + 4] = 0x04; // VEOF
+        termios[17 + 6] = 0x01; // VMIN
         Self {
             regs: [0; 32],
             fregs: [0; 32],
