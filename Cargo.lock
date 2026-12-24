@@ -1576,7 +1576,7 @@ dependencies = [
 
 [[package]]
 name = "mterm-ffi"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "mterm-runtime",
  "mterm-terminal",
@@ -1587,7 +1587,7 @@ dependencies = [
 
 [[package]]
 name = "mterm-runtime"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1609,7 +1609,7 @@ dependencies = [
 
 [[package]]
 name = "mterm-terminal"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.22.1",
  "fontdue",
