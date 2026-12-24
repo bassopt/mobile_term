@@ -38,6 +38,9 @@ enum GuestFd {
     Stdin,
     Stdout,
     Stderr,
+    DevNull,
+    DevZero,
+    DevRandom,
     File { file: File, path: PathBuf },
     Dir { entries: Vec<(String, u8, u64)>, offset: usize, guest_path: String },
 }
@@ -1020,8 +1023,12 @@ impl Rv64Machine {
             // faccessat(dirfd, pathname, mode, flags)
             48 => {
                 let path = self.read_cstring(a1);
-                let host = self.resolve_at(a0 as i32, &path);
-                if host.exists() { 0 } else { -2 }
+                if is_virtual_dev(&path) {
+                    0
+                } else {
+                    let host = self.resolve_at(a0 as i32, &path);
+                    if host.exists() { 0 } else { -2 }
+                }
             }
             // chdir(path)
             49 => {
@@ -1037,45 +1044,62 @@ impl Rv64Machine {
             // openat(dirfd, pathname, flags, mode)
             56 => {
                 let path_str = self.read_cstring(a1);
-                let host_path = self.resolve_at(a0 as i32, &path_str);
-                let flags = a2 as i32;
-                let o_directory = (flags & 0o200000) != 0;
-                if host_path.is_dir() || o_directory {
-                    match fs::read_dir(&host_path) {
-                        Ok(rd) => {
-                            let mut entries = vec![
-                                (".".to_string(), 4u8, 1u64),
-                                ("..".to_string(), 4u8, 2u64),
-                            ];
-                            for (idx, e) in rd.flatten().enumerate() {
-                                if let Ok(name) = e.file_name().into_string() {
-                                    let dt = if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                                        4
-                                    } else {
-                                        8
-                                    };
-                                    entries.push((name, dt, (idx + 3) as u64));
-                                }
-                            }
-                            let fd = self.next_fd;
-                            self.next_fd += 1;
-                            self.fds.insert(fd, GuestFd::Dir { entries, offset: 0, guest_path: path_str });
-                            fd as i64
-                        }
-                        Err(_) => -2,
-                    }
+                if let Some(vfd) = open_virtual_dev(&path_str) {
+                    let fd = self.next_fd;
+                    self.next_fd += 1;
+                    self.fds.insert(fd, vfd);
+                    fd as i64
                 } else {
-                    let write = (flags & 0o3) != 0;
-                    let create = (flags & 0o100) != 0;
-                    let trunc = (flags & 0o1000) != 0;
-                    match OpenOptions::new().read(true).write(write).create(create).truncate(trunc).open(&host_path) {
-                        Ok(file) => {
-                            let fd = self.next_fd;
-                            self.next_fd += 1;
-                            self.fds.insert(fd, GuestFd::File { file, path: host_path });
-                            fd as i64
+                    let host_path = self.resolve_at(a0 as i32, &path_str);
+                    let flags = a2 as i32;
+                    let o_directory = (flags & 0o200000) != 0;
+                    if host_path.is_dir() || o_directory {
+                        match fs::read_dir(&host_path) {
+                            Ok(rd) => {
+                                let mut entries = vec![
+                                    (".".to_string(), 4u8, 1u64),
+                                    ("..".to_string(), 4u8, 2u64),
+                                ];
+                                for (idx, e) in rd.flatten().enumerate() {
+                                    if let Ok(name) = e.file_name().into_string() {
+                                        let dt = if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                                            4
+                                        } else {
+                                            8
+                                        };
+                                        entries.push((name, dt, (idx + 3) as u64));
+                                    }
+                                }
+                                let fd = self.next_fd;
+                                self.next_fd += 1;
+                                self.fds.insert(fd, GuestFd::Dir { entries, offset: 0, guest_path: path_str });
+                                fd as i64
+                            }
+                            Err(_) => -2,
                         }
-                        Err(_) => -2, // ENOENT
+                    } else {
+                        let acc = flags & 0o3;
+                        let read = acc != 1;
+                        let write = acc != 0;
+                        let create = (flags & 0o100) != 0;
+                        let trunc = (flags & 0o1000) != 0;
+                        let append = (flags & 0o2000) != 0;
+                        match OpenOptions::new()
+                            .read(read)
+                            .write(write)
+                            .create(create)
+                            .truncate(trunc)
+                            .append(append)
+                            .open(&host_path)
+                        {
+                            Ok(file) => {
+                                let fd = self.next_fd;
+                                self.next_fd += 1;
+                                self.fds.insert(fd, GuestFd::File { file, path: host_path });
+                                fd as i64
+                            }
+                            Err(_) => -2, // ENOENT
+                        }
                     }
                 }
             }
@@ -1131,23 +1155,39 @@ impl Rv64Machine {
             }
             // read(fd, buf, count)
             63 => {
-                let mut tmp = vec![0u8; (a2 as usize).min(262144)];
-                if let Some(GuestFd::File { file, .. }) = self.fds.get_mut(&(a0 as i32)) {
-                    match file.read(&mut tmp) {
-                        Ok(n) => {
-                            self.mem.write_bytes(a1, &tmp[..n]);
-                            n as i64
-                        }
-                        Err(_) => -5,
+                let n = (a2 as usize).min(262144);
+                match self.fds.get_mut(&(a0 as i32)) {
+                    Some(GuestFd::DevNull | GuestFd::Stdin) => 0,
+                    Some(GuestFd::DevZero) => {
+                        self.mem.zero_range(a1, n);
+                        n as i64
                     }
-                } else {
-                    0
+                    Some(GuestFd::DevRandom) => {
+                        let mut tmp = vec![0u8; n];
+                        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut tmp);
+                        self.mem.write_bytes(a1, &tmp);
+                        n as i64
+                    }
+                    Some(GuestFd::File { file, .. }) => {
+                        let mut tmp = vec![0u8; n];
+                        match file.read(&mut tmp) {
+                            Ok(got) => {
+                                self.mem.write_bytes(a1, &tmp[..got]);
+                                got as i64
+                            }
+                            Err(_) => -5,
+                        }
+                    }
+                    _ => -9,
                 }
             }
             // write(fd, buf, count)
             64 => {
                 let bytes = self.mem.read_bytes(a1, (a2 as usize).min(262144));
                 match self.fds.get_mut(&(a0 as i32)) {
+                    Some(GuestFd::DevNull | GuestFd::DevZero | GuestFd::DevRandom) => {
+                        bytes.len() as i64
+                    }
                     Some(GuestFd::Stdout | GuestFd::Stderr) => {
                         self.output.extend_from_slice(&bytes);
                         bytes.len() as i64
@@ -1164,6 +1204,9 @@ impl Rv64Machine {
                     let len = self.mem.load_u64(a1 + i * 16 + 8) as usize;
                     let bytes = self.mem.read_bytes(base, len.min(262144));
                     match self.fds.get_mut(&(a0 as i32)) {
+                        Some(GuestFd::DevNull | GuestFd::DevZero | GuestFd::DevRandom) => {
+                            total += bytes.len() as i64;
+                        }
                         Some(GuestFd::Stdout | GuestFd::Stderr) => {
                             self.output.extend_from_slice(&bytes);
                             total += bytes.len() as i64;
@@ -1219,26 +1262,42 @@ impl Rv64Machine {
             // newfstatat(dirfd, pathname, statbuf, flags)
             79 => {
                 let path = self.read_cstring(a1);
-                let host = if path.is_empty() {
-                    self.fd_host_path(a0 as i32)
+                if is_virtual_dev(&path) {
+                    let mut buf = [0u8; 128];
+                    buf[16..20].copy_from_slice(&(0o020666u32).to_le_bytes()); // S_IFCHR | 0666
+                    self.mem.write_bytes(a2, &buf);
+                    0
                 } else {
-                    Some(self.resolve_at(a0 as i32, &path))
-                };
-                match host.and_then(|p| fs::metadata(p).ok()) {
-                    Some(meta) => {
-                        self.write_linux_stat(a2, &meta);
-                        0
+                    let host = if path.is_empty() {
+                        self.fd_host_path(a0 as i32)
+                    } else {
+                        Some(self.resolve_at(a0 as i32, &path))
+                    };
+                    match host.and_then(|p| fs::metadata(p).ok()) {
+                        Some(meta) => {
+                            self.write_linux_stat(a2, &meta);
+                            0
+                        }
+                        None => -2,
                     }
-                    None => -2,
                 }
             }
             // fstat(fd, statbuf)
             80 => {
                 let fd = a0 as i32;
-                if matches!(fd, 0 | 1 | 2) {
+                if matches!(
+                    self.fds.get(&fd),
+                    Some(
+                        GuestFd::Stdin
+                            | GuestFd::Stdout
+                            | GuestFd::Stderr
+                            | GuestFd::DevNull
+                            | GuestFd::DevZero
+                            | GuestFd::DevRandom
+                    )
+                ) {
                     let mut buf = [0u8; 128];
-                    // S_IFCHR | 0o620
-                    buf[16..20].copy_from_slice(&(0o020620u32).to_le_bytes());
+                    buf[16..20].copy_from_slice(&(0o020666u32).to_le_bytes());
                     self.mem.write_bytes(a1, &buf);
                     0
                 } else if let Some(p) = self.fd_host_path(fd) {
@@ -1362,30 +1421,39 @@ impl Rv64Machine {
             // statx(dirfd, pathname, flags, mask, statxbuf)
             291 => {
                 let path = self.read_cstring(a1);
-                let host = if path.is_empty() {
-                    self.fd_host_path(a0 as i32)
+                if is_virtual_dev(&path) {
+                    let mut buf = [0u8; 256];
+                    buf[0..4].copy_from_slice(&0x7ffu32.to_le_bytes());
+                    buf[4..8].copy_from_slice(&4096u32.to_le_bytes());
+                    buf[28..30].copy_from_slice(&(0o020666u16).to_le_bytes());
+                    self.mem.write_bytes(a4, &buf);
+                    0
                 } else {
-                    Some(self.resolve_at(a0 as i32, &path))
-                };
-                match host.and_then(|p| fs::metadata(p).ok()) {
-                    Some(meta) => {
-                        let mut buf = [0u8; 256];
-                        // stx_mask = STATX_BASIC_STATS (0x7ff)
-                        buf[0..4].copy_from_slice(&0x7ffu32.to_le_bytes());
-                        // stx_blksize
-                        buf[4..8].copy_from_slice(&4096u32.to_le_bytes());
-                        // stx_nlink
-                        buf[16..20].copy_from_slice(&(meta.nlink() as u32).to_le_bytes());
-                        // stx_mode
-                        buf[28..30].copy_from_slice(&(meta.mode() as u16).to_le_bytes());
-                        // stx_ino
-                        buf[32..40].copy_from_slice(&meta.ino().to_le_bytes());
-                        // stx_size
-                        buf[40..48].copy_from_slice(&meta.len().to_le_bytes());
-                        self.mem.write_bytes(a4, &buf);
-                        0
+                    let host = if path.is_empty() {
+                        self.fd_host_path(a0 as i32)
+                    } else {
+                        Some(self.resolve_at(a0 as i32, &path))
+                    };
+                    match host.and_then(|p| fs::metadata(p).ok()) {
+                        Some(meta) => {
+                            let mut buf = [0u8; 256];
+                            // stx_mask = STATX_BASIC_STATS (0x7ff)
+                            buf[0..4].copy_from_slice(&0x7ffu32.to_le_bytes());
+                            // stx_blksize
+                            buf[4..8].copy_from_slice(&4096u32.to_le_bytes());
+                            // stx_nlink
+                            buf[16..20].copy_from_slice(&(meta.nlink() as u32).to_le_bytes());
+                            // stx_mode
+                            buf[28..30].copy_from_slice(&(meta.mode() as u16).to_le_bytes());
+                            // stx_ino
+                            buf[32..40].copy_from_slice(&meta.ino().to_le_bytes());
+                            // stx_size
+                            buf[40..48].copy_from_slice(&meta.len().to_le_bytes());
+                            self.mem.write_bytes(a4, &buf);
+                            0
+                        }
+                        None => -2,
                     }
-                    None => -2,
                 }
             }
             // rseq
@@ -1465,6 +1533,41 @@ impl Rv64Machine {
             addr += 1;
         }
         String::from_utf8_lossy(&out).into_owned()
+    }
+}
+
+fn is_virtual_dev(path: &str) -> bool {
+    matches!(
+        path,
+        "/dev/null"
+            | "/dev/zero"
+            | "/dev/urandom"
+            | "/dev/random"
+            | "/dev/tty"
+            | "/dev/console"
+            | "/dev/stdin"
+            | "/dev/stdout"
+            | "/dev/stderr"
+            | "/dev/fd/0"
+            | "/dev/fd/1"
+            | "/dev/fd/2"
+            | "/proc/self/fd/0"
+            | "/proc/self/fd/1"
+            | "/proc/self/fd/2"
+    )
+}
+
+fn open_virtual_dev(path: &str) -> Option<GuestFd> {
+    match path {
+        "/dev/null" => Some(GuestFd::DevNull),
+        "/dev/zero" => Some(GuestFd::DevZero),
+        "/dev/urandom" | "/dev/random" => Some(GuestFd::DevRandom),
+        "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0" => Some(GuestFd::Stdin),
+        "/dev/tty" | "/dev/console" | "/dev/stdout" | "/dev/fd/1" | "/proc/self/fd/1" => {
+            Some(GuestFd::Stdout)
+        }
+        "/dev/stderr" | "/dev/fd/2" | "/proc/self/fd/2" => Some(GuestFd::Stderr),
+        _ => None,
     }
 }
 

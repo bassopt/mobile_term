@@ -392,25 +392,27 @@ impl BuiltinShell {
             }
 
             if let Some((redir_path, append)) = redirect {
-                let host = self.guest_to_host(&self.resolve_guest(&redir_path));
-                if let Some(p) = host.parent() {
-                    let _ = fs::create_dir_all(p);
-                }
-                let res = if append {
-                    OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(&host)
-                        .and_then(|mut f| f.write_all(out_text.as_bytes()))
-                } else {
-                    fs::write(&host, out_text.as_bytes())
-                };
-                if let Err(e) = res {
-                    return (
-                        format!("bash: {redir_path}: {e}\r\n").into_bytes(),
-                        1,
-                        None,
-                    );
+                if redir_path != "/dev/null" {
+                    let host = self.guest_to_host(&self.resolve_guest(&redir_path));
+                    if let Some(p) = host.parent() {
+                        let _ = fs::create_dir_all(p);
+                    }
+                    let res = if append {
+                        OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&host)
+                            .and_then(|mut f| f.write_all(out_text.as_bytes()))
+                    } else {
+                        fs::write(&host, out_text.as_bytes())
+                    };
+                    if let Err(e) = res {
+                        return (
+                            format!("bash: {redir_path}: {e}\r\n").into_bytes(),
+                            1,
+                            None,
+                        );
+                    }
                 }
                 stdin_buf = Some(String::new());
             } else if is_last {
